@@ -1,6 +1,6 @@
 # Design notes and benchmarks
 
-Sundown was called Lull until 0.3.0. These notes record how it was chosen and measured. They were written during development, so some describe the earlier prototype, not the shipped app.
+Sundown was called Lull until 0.3.0. These notes record how it was chosen and measured. They were written during development, so some describe the earlier prototype, not the shipped app. The Media Engine renderer that some of them compare was removed in 0.4.1.
 
 | Note | What it covers |
 | --- | --- |
