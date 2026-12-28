@@ -43,7 +43,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows::Win32::UI::Shell::UrlCreateFromPathW;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, PWSTR, Result};
+use windows::core::{Error, HSTRING, IInspectable, Interface, PCWSTR, PWSTR, Result};
 
 use crate::log::log;
 use crate::still::Frame;
@@ -57,6 +57,13 @@ use crate::still::Frame;
 ///   presents into the same swap chain, so the last frame stays on screen.
 ///
 /// Drop clears the window, so the stock wallpaper shows again.
+/// Why `Player::open` failed.
+pub enum OpenError {
+    /// The graphics device is not ready. The video can be fine.
+    Graphics(Error),
+    Video(Error),
+}
+
 pub struct Player {
     decoder: Option<Decoder>,
     sink: Arc<Mutex<FrameSink>>,
@@ -90,9 +97,10 @@ impl Player {
         start: Option<TimeSpan>,
         notify_hwnd: HWND,
         generation: usize,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, OpenError> {
         let notify = notify_hwnd.0 as usize;
-        let sink = Arc::new(Mutex::new(FrameSink::new(hwnd, width, height, notify)?));
+        let sink = FrameSink::new(hwnd, width, height, notify).map_err(OpenError::Graphics)?;
+        let sink = Arc::new(Mutex::new(sink));
         let mut player = Self {
             decoder: None,
             sink,
@@ -100,8 +108,19 @@ impl Player {
             resume_at: start,
             notify,
         };
-        player.reopen(generation)?;
-        Ok(player)
+        match player.reopen(generation) {
+            Ok(()) => Ok(player),
+            Err(error) if player.device_lost() => Err(OpenError::Graphics(error)),
+            Err(error) => Err(OpenError::Video(error)),
+        }
+    }
+
+    /// True when Windows removed the graphics device, for example for a driver
+    /// update. Does not wait for a frame that is being presented.
+    pub fn device_lost(&self) -> bool {
+        self.sink
+            .try_lock()
+            .is_ok_and(|sink| unsafe { sink.d3d.GetDeviceRemovedReason() }.is_err())
     }
 
     /// True after `release` or `replace`, until `reopen`.
@@ -207,6 +226,9 @@ struct Decoder {
     opened_token: i64,
     seek_token: i64,
     enabled: Arc<AtomicBool>,
+    /// Held while `enabled` changes or decides between `Play` and `Pause`, so
+    /// the last call always matches it.
+    control: Arc<Mutex<()>>,
     start: Option<TimeSpan>,
     /// True until the seek to `start` completes.
     held: Arc<AtomicBool>,
@@ -240,6 +262,7 @@ impl Decoder {
             opened_token: 0,
             seek_token: 0,
             enabled: Arc::new(AtomicBool::new(true)),
+            control: Arc::default(),
             start,
             held: Arc::clone(&held),
             sink: Arc::clone(sink),
@@ -283,6 +306,7 @@ impl Decoder {
             media.MediaOpened(&TypedEventHandler::<MediaPlayer, IInspectable>::new({
                 let held = Arc::clone(&held);
                 let enabled = Arc::clone(&decoder.enabled);
+                let control = Arc::clone(&decoder.control);
                 move |sender, _| {
                     let session = sender
                         .as_ref()
@@ -309,16 +333,12 @@ impl Decoder {
                         }
                         // Play once the seek is set, so no frame from the
                         // start of the file is decoded first.
+                        let _control = control.lock();
                         if let Some(media) = sender.as_ref()
                             && enabled.load(Ordering::Acquire)
+                            && let Err(error) = media.Play()
                         {
-                            if let Err(error) = media.Play() {
-                                log!("Frame server play after seek failed: {error}");
-                            }
-                            // A pause on the main thread can come in between.
-                            if !enabled.load(Ordering::Acquire) {
-                                let _ = media.Pause();
-                            }
+                            log!("Frame server play after seek failed: {error}");
                         }
                     }
                     Ok(())
@@ -367,6 +387,7 @@ impl Decoder {
     }
 
     fn set_paused(&self, paused: bool) -> Result<()> {
+        let _control = self.control.lock();
         self.enabled.store(!paused, Ordering::Release);
         if paused {
             self.media.Pause()

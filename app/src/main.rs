@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use app::{App, Event, TIMER_MISSING, TIMER_POLL, TIMER_RELEASE};
+use app::{App, Event, TIMER_CONFIG, TIMER_MISSING, TIMER_POLL, TIMER_RELEASE};
 use client::Reply;
 use config::Config;
 use log::log;
@@ -95,7 +95,9 @@ struct Modal(HWND);
 
 impl Modal {
     fn enter(hwnd: HWND) -> Option<Self> {
-        (!MODAL.replace(true)).then_some(Self(hwnd))
+        // Not `then_some`: it builds the guard first, and dropping that guard
+        // would end the modal loop that is already running.
+        (!MODAL.replace(true)).then(|| Self(hwnd))
     }
 }
 
@@ -262,12 +264,14 @@ fn control(hwnd: HWND, control: Control) -> std::result::Result<(), String> {
             return explain(client::text(hwnd, COPY_PLAYLIST, folder.as_os_str()));
         }
         Control::Next => {
-            let folder = load_config()?.playlist.ok_or("no folder is set")?;
-            let current = client::status(hwnd).and_then(|status| status.video);
-            if playlist::next(&videos(&folder)?, current.as_deref()).is_none() {
-                return Err(format!("no other video in {}", folder.display()));
-            }
-            ID_NEXT
+            // The running copy decides: its folder can differ from the file on
+            // disk after a save that failed.
+            return match client::command(hwnd, ID_NEXT) {
+                Reply::Failed => {
+                    Err("there is no other video, or a save failed; see wallpaper.log".into())
+                }
+                reply => explain(reply),
+            };
         }
         Control::Every(id) => id,
         Control::Pause => ID_PAUSE_ON,
@@ -848,6 +852,7 @@ unsafe extern "system" fn window_proc(
                 TIMER_POLL => Some(Event::Tick),
                 TIMER_RELEASE => Some(Event::Release),
                 TIMER_MISSING => Some(Event::Missing),
+                TIMER_CONFIG => Some(Event::ReadConfig),
                 _ => None,
             };
             if let Some(event) = event {

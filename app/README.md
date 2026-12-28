@@ -81,7 +81,7 @@ The app keeps its settings in `%APPDATA%\Sundown\config.ini`. It writes the file
 
 A save writes `config.ini.tmp` and then replaces `config.ini` with it. So a crash leaves the old file or the new one. If a save fails, the app shows a balloon with the reason.
 
-If `config.ini` exists but cannot be read, for example because it is not UTF-8 or another program holds it, the app tries again for at least 2 s. Then it starts with the default settings and shows a balloon. The next change renames the file to `config.ini.bad` before it writes a new `config.ini`. If the rename fails, the app saves nothing. An older `config.ini.bad` is replaced.
+If `config.ini` exists but cannot be read, for example because it is not UTF-8 or another program holds it, the app tries again for at least 2 s. Then it starts with the default settings and shows a balloon. It tries the file again every 5 s and before each change, and uses it as soon as it can be read. If a change comes first, the app renames the file to `config.ini.bad` (then `config.ini.bad2`, and so on) before it writes a new `config.ini`. If the rename fails, the app saves nothing.
 
 | Key | Values | Default |
 | --- | --- | --- |

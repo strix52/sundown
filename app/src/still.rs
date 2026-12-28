@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::{
@@ -34,6 +35,21 @@ pub struct Frame {
 pub struct Original {
     pub path: PathBuf,
     pub position: i32,
+}
+
+/// Runs `work` on its own thread and waits for it. The settings window sends its
+/// commands with `SendMessage`, and COM refuses to call Explorer from a thread
+/// that is answering one (RPC_E_CANTCALLOUT_ININPUTSYNCCALL).
+fn with_com<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let result = work();
+            CoUninitialize();
+            result
+        });
+        thread.join().unwrap_or_else(|_| Err(E_FAIL.into()))
+    })
 }
 
 fn desktop_wallpaper() -> Result<IDesktopWallpaper> {
@@ -81,25 +97,37 @@ fn is_managed_by_windows() -> bool {
     found && kind != 0
 }
 
-/// Makes `frame` the Windows wallpaper. Returns the wallpaper it replaced, or
-/// `None` when that was an earlier still.
-pub fn set(frame: &Frame) -> Result<Option<Original>> {
-    let dir = config::dir().ok_or_else(|| Error::new(E_FAIL, "APPDATA is not set"))?;
+/// The wallpaper that `set` would replace, or `None` when that is an earlier
+/// still. Save it before `set`, or a crash in between loses it.
+pub fn original() -> Result<Option<Original>> {
+    with_com(find_original)
+}
+
+fn find_original() -> Result<Option<Original>> {
     let wallpaper = desktop_wallpaper()?;
-    let before = current(&wallpaper)?;
-    let original = if is_still(&before) {
-        None
-    } else if is_managed_by_windows() || !before.is_file() {
+    let path = current(&wallpaper)?;
+    if is_still(&path) {
+        return Ok(None);
+    }
+    if is_managed_by_windows() || !path.is_file() {
         return Err(Error::new(
             E_FAIL,
             "The Windows background is not a single picture, so Sundown could not restore it later",
         ));
-    } else {
-        Some(Original {
-            path: before.clone(),
-            position: unsafe { wallpaper.GetPosition() }?.0,
-        })
-    };
+    }
+    let position = unsafe { wallpaper.GetPosition() }?.0;
+    Ok(Some(Original { path, position }))
+}
+
+/// Makes `frame` the Windows wallpaper.
+pub fn set(frame: &Frame) -> Result<()> {
+    with_com(|| apply(frame))
+}
+
+fn apply(frame: &Frame) -> Result<()> {
+    let dir = config::dir().ok_or_else(|| Error::new(E_FAIL, "APPDATA is not set"))?;
+    let wallpaper = desktop_wallpaper()?;
+    let before = current(&wallpaper)?;
     // A new name each time: Windows may not reload a path it already shows.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -119,12 +147,16 @@ pub fn set(frame: &Frame) -> Result<Option<Original>> {
     if is_still(&before) && before != path {
         let _ = std::fs::remove_file(before);
     }
-    Ok(original)
+    Ok(())
 }
 
 /// Puts `original` back. Leaves a wallpaper the user chose since then alone and
 /// returns false.
 pub fn restore(original: &Original) -> Result<bool> {
+    with_com(|| put_back(original))
+}
+
+fn put_back(original: &Original) -> Result<bool> {
     let wallpaper = desktop_wallpaper()?;
     let still = current(&wallpaper)?;
     if !is_still(&still) {

@@ -145,6 +145,32 @@ impl Backoff {
     }
 }
 
+/// Counts graphics devices lost in quick succession. A driver update can lose
+/// several; a video that crashes the driver would lose them forever.
+#[derive(Default)]
+pub struct Losses {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl Losses {
+    const MOST: u32 = 5;
+    const FORGET: Duration = Duration::from_secs(60);
+
+    /// Returns false when it is time to give up.
+    pub fn lost(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= Self::FORGET)
+        {
+            self.count = 0;
+        }
+        self.last = Some(now);
+        self.count += 1;
+        self.count <= Self::MOST
+    }
+}
+
 /// What the player on the desktop does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Now {
@@ -236,6 +262,17 @@ mod tests {
             assert!(backoff.ready(now));
         }
         assert!(backoff.failed(now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_few_lost_devices_are_normal_but_not_a_long_series() {
+        let start = Instant::now();
+        let mut losses = Losses::default();
+        for second in 0..5 {
+            assert!(losses.lost(start + Duration::from_secs(second)));
+        }
+        assert!(!losses.lost(start + Duration::from_secs(5)));
+        assert!(losses.lost(start + Duration::from_secs(65)));
     }
 
     #[test]

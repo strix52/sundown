@@ -27,23 +27,25 @@ use windows::core::{GUID, HSTRING, Result};
 
 use crate::config::{self, Config};
 use crate::desktop::{self, Desktop, ForegroundApp};
+use crate::frame_server::{OpenError, Player};
 use crate::log::log;
-use crate::policy::{Backoff, Coverage, Now, Pauses, Step, next_step, reason};
+use crate::policy::{Backoff, Coverage, Losses, Now, Pauses, Step, next_step, reason};
 use crate::protocol::{SETTINGS_EXE, State, Status};
 use crate::tray::{Glyph, Tray};
-use crate::{frame_server::Player, playlist, still};
+use crate::{playlist, still};
 
 pub const TIMER_POLL: usize = 1;
 pub const TIMER_RELEASE: usize = 2;
 pub const TIMER_MISSING: usize = 3;
+pub const TIMER_CONFIG: usize = 4;
 const POLL_MS: u32 = 250;
 const RELEASE_MS: u32 = 20_000;
 /// How often to look for a video that is not there, for example on a drive that
 /// connects late. The wait doubles up to the longest.
 const MISSING_MS: u32 = 10_000;
 const MISSING_LONGEST_MS: u32 = 5 * 60_000;
-/// At most one automatic reopen after a lost graphics device per interval.
-const DEVICE_REOPEN_INTERVAL: Duration = Duration::from_secs(60);
+/// How often to try a config file that could not be read.
+const CONFIG_MS: u32 = 5_000;
 
 /// Windows 11 Energy Saver status (winnt.h). The `windows` crate does not
 /// declare it. Values: 0 off, 1 standard, 2 high savings.
@@ -55,6 +57,8 @@ pub enum Event {
     Release,
     /// Looks again for a missing video.
     Missing,
+    /// Tries the config file again, after it could not be read.
+    ReadConfig,
     /// Another window came to the front.
     Foreground,
     Reason(u8, bool),
@@ -128,6 +132,12 @@ impl std::fmt::Display for Memory {
     }
 }
 
+/// The settings that a chosen video changes at once.
+struct Before {
+    playlist: Option<PathBuf>,
+    paused: bool,
+}
+
 pub struct App {
     hwnd: HWND,
     config: Config,
@@ -143,7 +153,9 @@ pub struct App {
     started: bool,
     /// The chosen video is saved to the config only after it opens.
     unsaved_video: bool,
-    device_reopened: Option<Instant>,
+    /// What to put back when the chosen video does not open.
+    before: Option<Before>,
+    losses: Losses,
     active: Option<Active>,
     /// Where the next player starts after a rebuild of the desktop window.
     resume_at: Option<TimeSpan>,
@@ -205,10 +217,11 @@ impl App {
             config.video.as_deref().map(Path::display)
         );
         if unread {
+            unsafe { SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_MS, None) };
             tray.balloon(
                 "Sundown",
-                "Sundown cannot read its settings and uses the defaults. The next change keeps \
-                 the old file as config.ini.bad.",
+                "Sundown cannot read its settings and uses the defaults. It tries again until \
+                 you change something. Then it keeps the old file as config.ini.bad.",
             );
         }
         Ok(Self {
@@ -221,7 +234,8 @@ impl App {
             missing_ms: None,
             started: false,
             unsaved_video: false,
-            device_reopened: None,
+            before: None,
+            losses: Losses::default(),
             active: None,
             resume_at: None,
             video_since: Instant::now(),
@@ -289,6 +303,10 @@ impl App {
 
     /// Returns false when a command could not do its work.
     pub fn handle(&mut self, event: Event) -> bool {
+        // A change must build on the real settings when they can be read now.
+        if self.unread && !matches!(event, Event::Tick | Event::Foreground) {
+            self.read_config();
+        }
         let done = self.react(event);
         if self.started {
             self.apply();
@@ -304,6 +322,9 @@ impl App {
                     self.detach();
                     self.attach.failed(Instant::now());
                     log!("Desktop host changed; reattaching");
+                }
+                if self.active.as_ref().is_some_and(|a| a.player.device_lost()) {
+                    self.device_lost();
                 }
                 self.refresh_polled();
                 let minutes = u64::from(self.config.playlist_minutes);
@@ -332,16 +353,20 @@ impl App {
                 }
             }
             Event::Missing => self.look_for_missing(),
+            // `handle` did it.
+            Event::ReadConfig => {}
             Event::Foreground => self.refresh_app(),
             Event::Reason(flag, on) => self.pauses.set(flag, on),
             Event::Video(path) => return self.choose_video(path),
             Event::NextVideo => {
                 self.playlist_failures = 0;
                 if !self.play_next() {
+                    log!("The playlist has no other video");
                     self.tray
                         .balloon("Sundown", "The playlist folder has no other video.");
                     return false;
                 }
+                self.before = None;
                 self.unpause();
                 return self.save();
             }
@@ -349,6 +374,9 @@ impl App {
             Event::Playlist(None) => {
                 log!("Playlist off");
                 self.config.playlist = None;
+                if let Some(before) = &mut self.before {
+                    before.playlist = None;
+                }
                 return self.save();
             }
             Event::PlaylistMinutes(minutes) => {
@@ -386,25 +414,20 @@ impl App {
                 }
             }
             Event::MediaFailed(generation) => {
-                if generation == self.generation && self.active.is_some() {
-                    self.playback_failed("The video could not be played.");
+                if generation == self.generation
+                    && let Some(active) = &self.active
+                {
+                    // Without its device, no video can play.
+                    if active.player.device_lost() {
+                        self.device_lost();
+                    } else {
+                        self.playback_failed("The video could not be played.");
+                    }
                 }
             }
             Event::DeviceLost(generation) => {
                 if generation == self.generation && self.active.is_some() {
-                    let now = Instant::now();
-                    if self
-                        .device_reopened
-                        .is_some_and(|last| now.duration_since(last) < DEVICE_REOPEN_INTERVAL)
-                    {
-                        self.fail("The graphics device was lost again.");
-                    } else {
-                        // `apply` opens a new player, with a new device, when
-                        // playback is allowed.
-                        log!("Graphics device lost; reopening the player");
-                        self.device_reopened = Some(now);
-                        self.detach();
-                    }
+                    self.device_lost();
                 }
             }
             Event::TaskbarCreated => {
@@ -437,6 +460,11 @@ impl App {
                 (Some(folder), Some(parent)) => playlist::same_path(folder, parent),
                 _ => false,
             };
+            // With an earlier choice still unopened, keep what was before that.
+            self.before.get_or_insert_with(|| Before {
+                playlist: self.config.playlist.clone(),
+                paused: self.config.paused,
+            });
             if !in_playlist {
                 self.config.playlist = None;
             }
@@ -444,7 +472,8 @@ impl App {
             self.unpause();
             self.set_video(path);
             // The video is saved when it opens, which can be much later while
-            // the desktop is covered. The rest is true now.
+            // the desktop is covered. The rest is true now, and `fail` puts it
+            // back when the video does not open.
             return self.save();
         };
         // Keep the current video, playing or not, and the saved config.
@@ -468,6 +497,7 @@ impl App {
         };
         log!("Playlist: {} videos in {}", videos.len(), folder.display());
         self.config.playlist = Some(folder);
+        self.before = None;
         self.playlist_failures = 0;
         self.video_since = Instant::now();
         let current = self.config.video.as_deref();
@@ -484,6 +514,9 @@ impl App {
     fn set_paused(&mut self, paused: bool) -> bool {
         self.pauses.set(reason::MANUAL, paused);
         self.config.paused = paused;
+        if let Some(before) = &mut self.before {
+            before.paused = paused;
+        }
         self.save()
     }
 
@@ -541,6 +574,37 @@ impl App {
             _ => {}
         }
         self.update_status();
+    }
+
+    /// `apply` opens a new player, with a new device, when playback is allowed.
+    fn device_lost(&mut self) {
+        let now = Instant::now();
+        if self.losses.lost(now) {
+            log!("Graphics device lost; reopening the player");
+            self.detach();
+            self.attach.failed(now);
+        } else {
+            self.fail("The graphics device was lost too often. Choose a video to try again.");
+        }
+    }
+
+    /// Uses the config file when it can be read now.
+    fn read_config(&mut self) {
+        let Ok(config) = Config::load() else {
+            return;
+        };
+        log!("config.ini can be read now");
+        self.unread = false;
+        let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_CONFIG) };
+        self.active = None;
+        self.resume_at = None;
+        self.before = None;
+        self.unsaved_video = false;
+        self.clear_failure();
+        self.saved_video = config.video.clone();
+        self.pauses.set(reason::MANUAL, config.paused);
+        self.pauses.savers_count = config.pause_on_energy_saver;
+        self.config = config;
     }
 
     /// Builds a new player after the old one could not continue.
@@ -660,22 +724,50 @@ impl App {
         let Some(active) = &self.active else {
             return false;
         };
-        match active.player.capture().and_then(|frame| still::set(&frame)) {
-            Ok(original) => {
+        let frame = active.player.capture();
+        let (frame, original) = match frame.and_then(|frame| Ok((frame, still::original()?))) {
+            Ok(both) => both,
+            Err(error) => return self.still_failed(&error),
+        };
+        let before = (
+            self.config.original_wallpaper.clone(),
+            self.config.original_position,
+        );
+        let changed = original.is_some();
+        if let Some(original) = original {
+            // On disk first, so the way back is never lost.
+            self.config.original_wallpaper = Some(original.path);
+            self.config.original_position = original.position;
+            if !self.save() {
+                (
+                    self.config.original_wallpaper,
+                    self.config.original_position,
+                ) = before;
+                return false;
+            }
+        }
+        match still::set(&frame) {
+            Ok(()) => {
                 log!("Windows wallpaper set to the current frame");
-                if let Some(original) = original {
-                    self.config.original_wallpaper = Some(original.path);
-                    self.config.original_position = original.position;
-                    return self.save();
-                }
                 true
             }
             Err(error) => {
-                log!("Still wallpaper failed: {error}");
-                self.tray.balloon("Sundown", &error.message());
-                false
+                if changed {
+                    (
+                        self.config.original_wallpaper,
+                        self.config.original_position,
+                    ) = before;
+                    self.save();
+                }
+                self.still_failed(&error)
             }
         }
+    }
+
+    fn still_failed(&self, error: &windows::core::Error) -> bool {
+        log!("Still wallpaper failed: {error}");
+        self.tray.balloon("Sundown", &error.message());
+        false
     }
 
     fn restore_wallpaper(&mut self) -> bool {
@@ -746,7 +838,13 @@ impl App {
                     paused: false,
                 });
             }
-            Err(error) => {
+            Err(OpenError::Graphics(error)) => {
+                // Not the fault of the video. A later poll tick tries again.
+                if self.attach.failed(now) {
+                    log!("Graphics device not ready: {error}");
+                }
+            }
+            Err(OpenError::Video(error)) => {
                 self.playback_failed(&format!("The video could not be opened ({error})."));
             }
         }
@@ -756,6 +854,7 @@ impl App {
     fn opened(&mut self) {
         if self.unsaved_video {
             self.unsaved_video = false;
+            self.before = None;
             self.saved_video = self.config.video.clone();
             self.save();
         }
@@ -770,6 +869,17 @@ impl App {
         self.resume_at = None;
         self.disarm_release();
         self.tray.balloon("Sundown", message);
+        self.put_back();
+    }
+
+    /// Undoes what choosing a video changed, when that video never opened.
+    fn put_back(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.config.playlist = before.playlist;
+            self.config.paused = before.paused;
+            self.pauses.set(reason::MANUAL, before.paused);
+            self.save();
+        }
     }
 
     fn refresh_polled(&mut self) {
@@ -821,7 +931,10 @@ impl App {
             Ok(())
         };
         match aside.and_then(|()| {
-            self.unread = false;
+            if self.unread {
+                self.unread = false;
+                let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_CONFIG) };
+            }
             config.save()
         }) {
             Ok(()) => true,
@@ -888,7 +1001,9 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.active = None;
+        self.put_back();
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CONFIG);
             let _ = KillTimer(Some(self.hwnd), TIMER_POLL);
             let _ = KillTimer(Some(self.hwnd), TIMER_RELEASE);
             let _ = KillTimer(Some(self.hwnd), TIMER_MISSING);

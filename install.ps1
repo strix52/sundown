@@ -29,8 +29,9 @@ function Stop-Installed($folder, $name) {
     $running | Where-Object { $_.ProcessName -ne $name } | Stop-Process -Force -ErrorAction SilentlyContinue
     # Not `& $app`: PowerShell 5 stops on the "not running" message of sundown.exe.
     # Its exit code is also 1 when nothing runs, so look at the processes instead.
+    # `--stop` reaches any running copy, so use it only when that copy is this one.
     $app = Join-Path $folder "$name.exe"
-    if (Test-Path -LiteralPath $app) {
+    if ($running | Where-Object { $_.ProcessName -eq $name }) {
         try { Start-Process $app -ArgumentList '--stop' -Wait -WindowStyle Hidden }
         catch { Write-Warning "Could not run $app --stop: $_" }
     }
@@ -42,7 +43,7 @@ function Stop-Installed($folder, $name) {
     }
 }
 
-# These two return $false, with a warning, when something stays behind.
+# These return $false, with a warning, when something stays behind.
 function Remove-Files($path) {
     if (-not (Test-Path -LiteralPath $path)) { return $true }
     Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
@@ -54,6 +55,21 @@ function Remove-Files($path) {
     return $false
 }
 
+# Only what the installer put there. Other files, and then the folder, stay.
+function Remove-Installed($folder, $name) {
+    $ok = $true
+    foreach ($file in "$name.exe", "$name-settings.exe", 'LICENSE', 'THIRD-PARTY-NOTICES.md') {
+        if (-not (Remove-Files (Join-Path $folder $file))) { $ok = $false }
+    }
+    if ($ok -and (Test-Path -LiteralPath $folder)) {
+        if (Get-ChildItem -LiteralPath $folder -Force | Select-Object -First 1) {
+            Write-Host "$folder holds other files, so it stays."
+        }
+        else { $ok = Remove-Files $folder }
+    }
+    return $ok
+}
+
 function Remove-RunEntry($name) {
     if (-not (Get-ItemProperty $run -Name $name -ErrorAction SilentlyContinue)) { return $true }
     try { Remove-ItemProperty $run -Name $name; return $true }
@@ -62,7 +78,7 @@ function Remove-RunEntry($name) {
 
 if ($Uninstall) {
     Stop-Installed $dir 'sundown'
-    $results = (Remove-RunEntry 'Sundown'), (Remove-Files $lnk), (Remove-Files $dir)
+    $results = (Remove-RunEntry 'Sundown'), (Remove-Files $lnk), (Remove-Installed $dir 'sundown')
     if ($results -contains $false) { Exit-Failed 'Sundown is only partly removed. See the warnings above.' }
     Write-Host "Sundown removed. Settings stay in $env:APPDATA\Sundown."
     return
@@ -114,7 +130,7 @@ if ($Autostart) {
 # Its settings in %APPDATA%\Lull stay; Sundown copies them on its first start.
 [void](Remove-RunEntry 'Lull')
 [void](Remove-Files (Join-Path $menu 'Lull.lnk'))
-[void](Remove-Files $oldDir)
+[void](Remove-Installed $oldDir 'lull')
 
 Start-Process $exe -WorkingDirectory $dir
 Write-Host "Sundown installed to $dir and added to the Start menu."

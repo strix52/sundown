@@ -74,13 +74,20 @@ pub fn import_old() -> bool {
 }
 
 /// Renames a config file that cannot be read to `config.ini.bad`, so that a
-/// save cannot destroy it.
+/// save cannot destroy it. Earlier ones stay: the next is `config.ini.bad2`.
 pub fn set_aside() -> io::Result<()> {
     set_aside_in(&dir().ok_or_else(no_dir)?)
 }
 
 fn set_aside_in(dir: &Path) -> io::Result<()> {
-    match fs::rename(dir.join(FILE), dir.join("config.ini.bad")) {
+    let mut to = dir.join("config.ini.bad");
+    let mut number = 2;
+    // `try_exists` fails when Windows cannot tell. Then keep the file.
+    while to.try_exists()? {
+        to = dir.join(format!("config.ini.bad{number}"));
+        number += 1;
+    }
+    match fs::rename(dir.join(FILE), to) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -308,6 +315,18 @@ mod tests {
         assert_eq!(Config::load_from(&folder.0).unwrap(), Config::default());
         // Nothing left to set aside is not an error.
         set_aside_in(&folder.0).unwrap();
+
+        // A second bad file does not replace the first.
+        fs::write(folder.0.join(FILE), "second").unwrap();
+        set_aside_in(&folder.0).unwrap();
+        assert_ne!(
+            fs::read(folder.0.join("config.ini.bad")).unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            fs::read(folder.0.join("config.ini.bad2")).unwrap(),
+            b"second"
+        );
     }
 
     #[test]

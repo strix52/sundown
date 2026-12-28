@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use sundown_shared::client::{self, Reply};
 use sundown_shared::config::{self, Config};
-use sundown_shared::protocol::{COPY_TOGGLE_APP, ID_AUTOSTART, ID_SAVER, Status};
+use sundown_shared::protocol::{
+    COPY_TOGGLE_APP, ID_AUTOSTART, ID_PAUSE_ON, ID_RESUME, ID_SAVER, Status,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Link {
@@ -119,7 +121,12 @@ impl Command {
         let (reply, failure) = match self {
             Self::Id(id) => (
                 client::command(hwnd, id),
-                "Sundown could not do that.".to_owned(),
+                match id {
+                    // These two always work; only the save can fail.
+                    ID_PAUSE_ON | ID_RESUME => "Sundown did this, but could not save it.",
+                    _ => "Sundown could not do that.",
+                }
+                .to_owned(),
             ),
             Self::Text(kind, text) => (
                 client::text(hwnd, kind, &text),
