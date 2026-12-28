@@ -19,10 +19,13 @@ use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackSession, MediaPlayer, MediaPlayerFailedEventArgs};
-use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, E_UNEXPECTED, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice, IDCompositionDevice,
@@ -40,7 +43,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows::Win32::UI::Shell::UrlCreateFromPathW;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, PWSTR, Result};
+use windows::core::{Error, HSTRING, IInspectable, Interface, PCWSTR, PWSTR, Result};
 
 use crate::log::log;
 use crate::still::Frame;
@@ -54,6 +57,13 @@ use crate::still::Frame;
 ///   presents into the same swap chain, so the last frame stays on screen.
 ///
 /// Drop clears the window, so the stock wallpaper shows again.
+/// Why `Player::open` failed.
+pub enum OpenError {
+    /// The graphics device is not ready. The video can be fine.
+    Graphics(Error),
+    Video(Error),
+}
+
 pub struct Player {
     decoder: Option<Decoder>,
     sink: Arc<Mutex<FrameSink>>,
@@ -87,9 +97,10 @@ impl Player {
         start: Option<TimeSpan>,
         notify_hwnd: HWND,
         generation: usize,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, OpenError> {
         let notify = notify_hwnd.0 as usize;
-        let sink = Arc::new(Mutex::new(FrameSink::new(hwnd, width, height, notify)?));
+        let sink = FrameSink::new(hwnd, width, height, notify).map_err(OpenError::Graphics)?;
+        let sink = Arc::new(Mutex::new(sink));
         let mut player = Self {
             decoder: None,
             sink,
@@ -97,8 +108,19 @@ impl Player {
             resume_at: start,
             notify,
         };
-        player.reopen(generation)?;
-        Ok(player)
+        match player.reopen(generation) {
+            Ok(()) => Ok(player),
+            Err(error) if player.device_lost() => Err(OpenError::Graphics(error)),
+            Err(error) => Err(OpenError::Video(error)),
+        }
+    }
+
+    /// True when Windows removed the graphics device, for example for a driver
+    /// update. Does not wait for a frame that is being presented.
+    pub fn device_lost(&self) -> bool {
+        self.sink
+            .try_lock()
+            .is_ok_and(|sink| unsafe { sink.d3d.GetDeviceRemovedReason() }.is_err())
     }
 
     /// True after `release` or `replace`, until `reopen`.
@@ -204,6 +226,9 @@ struct Decoder {
     opened_token: i64,
     seek_token: i64,
     enabled: Arc<AtomicBool>,
+    /// Held while `enabled` changes or decides between `Play` and `Pause`, so
+    /// the last call always matches it.
+    control: Arc<Mutex<()>>,
     start: Option<TimeSpan>,
     /// True until the seek to `start` completes.
     held: Arc<AtomicBool>,
@@ -237,6 +262,7 @@ impl Decoder {
             opened_token: 0,
             seek_token: 0,
             enabled: Arc::new(AtomicBool::new(true)),
+            control: Arc::default(),
             start,
             held: Arc::clone(&held),
             sink: Arc::clone(sink),
@@ -280,6 +306,7 @@ impl Decoder {
             media.MediaOpened(&TypedEventHandler::<MediaPlayer, IInspectable>::new({
                 let held = Arc::clone(&held);
                 let enabled = Arc::clone(&decoder.enabled);
+                let control = Arc::clone(&decoder.control);
                 move |sender, _| {
                     let session = sender
                         .as_ref()
@@ -293,7 +320,10 @@ impl Decoder {
                     if !matches!(size, Some((w, h)) if w > 0 && h > 0) {
                         log!("Frame server: the file has no video track");
                         notify(target, crate::WM_APP_MEDIA_FAILED, generation);
-                    } else if let Some(start) = start {
+                        return Ok(());
+                    }
+                    notify(target, crate::WM_APP_MEDIA_OPENED, generation);
+                    if let Some(start) = start {
                         let seek = session.map_or(Err(E_UNEXPECTED.into()), |session| {
                             session.SetPosition(start)
                         });
@@ -303,6 +333,7 @@ impl Decoder {
                         }
                         // Play once the seek is set, so no frame from the
                         // start of the file is decoded first.
+                        let _control = control.lock();
                         if let Some(media) = sender.as_ref()
                             && enabled.load(Ordering::Acquire)
                             && let Err(error) = media.Play()
@@ -356,6 +387,7 @@ impl Decoder {
     }
 
     fn set_paused(&self, paused: bool) -> Result<()> {
+        let _control = self.control.lock();
         self.enabled.store(!paused, Ordering::Release);
         if paused {
             self.media.Pause()
@@ -460,9 +492,30 @@ struct FrameSink {
 // carry no apartment affinity when callers serialize access.
 unsafe impl Send for FrameSink {}
 
+fn create_device() -> Result<ID3D11Device> {
+    unsafe {
+        let mut device = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        let device = device.ok_or(E_POINTER)?;
+        let multithread: ID3D11Multithread = device.cast()?;
+        let _ = multithread.SetMultithreadProtected(true);
+        Ok(device)
+    }
+}
+
 impl FrameSink {
     fn new(hwnd: HWND, width: u32, height: u32, notify: usize) -> Result<Self> {
-        let d3d = crate::player::create_device()?;
+        let d3d = create_device()?;
         let dxgi: IDXGIDevice = d3d.cast()?;
         unsafe {
             let adapter: IDXGIAdapter = dxgi.GetAdapter()?;
@@ -492,6 +545,9 @@ impl FrameSink {
         self.generation = generation;
         self.check_size = true;
         self.reported_error = false;
+        // The app ignored a loss that an older decoder reported. If the device
+        // is still lost, this decoder reports it again.
+        self.broken = false;
     }
 
     fn present(&mut self, media: &MediaPlayer) {

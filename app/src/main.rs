@@ -4,28 +4,27 @@
 //! desktop icons and steps aside whenever nobody can see it.
 
 mod app;
-mod config;
 mod desktop;
-mod dialog;
 mod frame_server;
 mod log;
-mod player;
-mod playlist;
-mod protocol;
+mod policy;
 mod still;
 mod tray;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use app::{App, Event, TIMER_POLL, TIMER_RELEASE, reason};
-use config::{Config, Renderer};
+use app::{App, Event, TIMER_CONFIG, TIMER_MISSING, TIMER_POLL, TIMER_RELEASE};
+use client::Reply;
+use config::Config;
 use log::log;
+use policy::reason;
 use protocol::*;
+use sundown_shared::{client, config, dialog, playlist, protocol};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0,
     WPARAM,
@@ -40,6 +39,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -51,6 +51,7 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_MEDIA_FAILED: u32 = WM_APP + 2;
 const WM_APP_DRAIN: u32 = WM_APP + 3;
 pub const WM_APP_DEVICE_LOST: u32 = WM_APP + 4;
+pub const WM_APP_MEDIA_OPENED: u32 = WM_APP + 5;
 
 const INSTANCE_MUTEX: PCWSTR = w!("Local\\Sundown.Instance");
 
@@ -64,7 +65,7 @@ const ID_APPS: u32 = 200;
 const MAX_APPS: usize = 50;
 
 const USAGE: &str = "\
-Usage: sundown [--media-engine | --frame-server] [video]
+Usage: sundown [video]
        sundown <command>
 
 Commands for the running copy:
@@ -94,7 +95,9 @@ struct Modal(HWND);
 
 impl Modal {
     fn enter(hwnd: HWND) -> Option<Self> {
-        (!MODAL.replace(true)).then_some(Self(hwnd))
+        // Not `then_some`: it builds the guard first, and dropping that guard
+        // would end the modal loop that is already running.
+        (!MODAL.replace(true)).then(|| Self(hwnd))
     }
 }
 
@@ -108,10 +111,7 @@ impl Drop for Modal {
 }
 
 enum Command {
-    Run {
-        video: Option<PathBuf>,
-        renderer: Option<Renderer>,
-    },
+    Run(Option<PathBuf>),
     Control(Control),
     Stop,
     Help,
@@ -130,7 +130,7 @@ enum Control {
 }
 
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> std::result::Result<Command, String> {
-    let (mut video, mut renderer, mut only) = (None, None, None);
+    let (mut video, mut only) = (None, None);
     let mut count = 0;
     while let Some(arg) = args.next() {
         count += 1;
@@ -155,8 +155,6 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> std::result::Result<C
                     ID_INTERVALS + index as u32,
                 )));
             }
-            Some("--media-engine") => renderer = Some(Renderer::MediaEngine),
-            Some("--frame-server") => renderer = Some(Renderer::FrameServer),
             Some("--help" | "-h" | "/?") => return Ok(Command::Help),
             Some(flag) if flag.starts_with("--") => return Err(format!("Unknown option {flag}")),
             _ if video.is_some() => return Err("Give one video path".into()),
@@ -169,7 +167,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> std::result::Result<C
     match only {
         Some(_) if count > 1 => Err("Give one command at a time".into()),
         Some(command) => Ok(command),
-        None => Ok(Command::Run { video, renderer }),
+        None => Ok(Command::Run(video)),
     }
 }
 
@@ -221,7 +219,7 @@ fn main() -> ExitCode {
         return forward(command);
     }
     match command {
-        Command::Run { video, renderer } => match run(video, renderer) {
+        Command::Run(video) => match run(video) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 log!("Fatal: {error}");
@@ -235,31 +233,22 @@ fn main() -> ExitCode {
     }
 }
 
-/// Sends one message and waits for the running instance to handle it.
-fn ask(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> usize {
-    let mut reply = 0;
-    unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            message,
-            WPARAM(wparam),
-            LPARAM(lparam),
-            SMTO_ABORTIFHUNG,
-            5_000,
-            Some(&raw mut reply),
-        )
-    };
-    reply
+fn explain(reply: Reply) -> std::result::Result<(), String> {
+    Err(match reply {
+        Reply::Done => return Ok(()),
+        Reply::Busy => "the running instance is busy; close its menu or dialog and try again",
+        Reply::Failed => "the running instance could not do it; see wallpaper.log",
+        Reply::NoAnswer => "the running instance did not answer",
+    }
+    .into())
 }
 
-fn ask_with_path(hwnd: HWND, kind: usize, path: &Path) -> bool {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let data = COPYDATASTRUCT {
-        dwData: kind,
-        cbData: (wide.len() * 2) as u32,
-        lpData: wide.as_ptr() as *mut _,
-    };
-    ask(hwnd, WM_COPYDATA, 0, &raw const data as isize) == 1
+fn load_config() -> std::result::Result<Config, String> {
+    Config::load().map_err(|error| format!("cannot read config.ini: {error}"))
+}
+
+fn videos(folder: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    playlist::videos(folder).map_err(|error| format!("cannot read {}: {error}", folder.display()))
 }
 
 fn control(hwnd: HWND, control: Control) -> std::result::Result<(), String> {
@@ -269,36 +258,31 @@ fn control(hwnd: HWND, control: Control) -> std::result::Result<(), String> {
             return Ok(());
         }
         Control::Folder(folder) => {
-            if playlist::videos(&folder).is_empty() {
+            if videos(&folder)?.is_empty() {
                 return Err(format!("no videos in {}", folder.display()));
             }
-            return ask_with_path(hwnd, COPY_PLAYLIST, &folder)
-                .then_some(())
-                .ok_or_else(|| "the running instance did not accept the folder".into());
+            return explain(client::text(hwnd, COPY_PLAYLIST, folder.as_os_str()));
         }
         Control::Next => {
-            let folder = Config::load().playlist.ok_or("no folder is set")?;
-            if playlist::videos(&folder).len() < 2 {
-                return Err(format!("no other video in {}", folder.display()));
-            }
-            ID_NEXT
+            // The running copy decides: its folder can differ from the file on
+            // disk after a save that failed.
+            return match client::command(hwnd, ID_NEXT) {
+                Reply::Failed => {
+                    Err("there is no other video, or a save failed; see wallpaper.log".into())
+                }
+                reply => explain(reply),
+            };
         }
         Control::Every(id) => id,
         Control::Pause => ID_PAUSE_ON,
         Control::Resume => ID_RESUME,
     };
-    // 0 also means that its menu or file dialog is open.
-    (ask(hwnd, WM_COMMAND, id as usize, 0) == 1)
-        .then_some(())
-        .ok_or_else(|| "the running instance is busy; close its menu and try again".into())
+    explain(client::command(hwnd, id))
 }
 
 fn status_text(hwnd: HWND) -> std::result::Result<String, String> {
-    let mut title = vec![0u16; 64 * 1024];
-    let length = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-    let status = Status::decode(&String::from_utf16_lossy(&title[..length]))
-        .ok_or("the running instance is another version")?;
-    let config = Config::load();
+    let status = client::status(hwnd).ok_or("the running instance is another version")?;
+    let config = load_config()?;
     let path = |path: Option<PathBuf>| path.map(|p| p.display().to_string()).unwrap_or_default();
     Ok(format!(
         "state={}\nreason={}\nvideo={}\nfolder={}\nevery={}\n",
@@ -315,7 +299,7 @@ fn forward(command: Command) -> ExitCode {
     let mut target = None;
     // The first instance may still be creating its window.
     for _ in 0..50 {
-        if let Ok(hwnd) = unsafe { FindWindowW(CONTROL_CLASS, None) } {
+        if let Some(hwnd) = client::find() {
             target = Some(hwnd);
             break;
         }
@@ -344,14 +328,13 @@ fn forward(command: Command) -> ExitCode {
             }
             ExitCode::SUCCESS
         },
-        Command::Run {
-            video: Some(path), ..
-        } => {
-            if ask_with_path(hwnd, COPY_VIDEO, &path) {
-                ExitCode::SUCCESS
-            } else {
-                eprintln!("sundown: the running instance did not accept the video");
-                ExitCode::FAILURE
+        Command::Run(Some(path)) => {
+            match explain(client::text(hwnd, COPY_VIDEO, path.as_os_str())) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("sundown: {message}");
+                    ExitCode::FAILURE
+                }
             }
         }
         Command::Control(command) => match control(hwnd, command) {
@@ -362,14 +345,71 @@ fn forward(command: Command) -> ExitCode {
             }
         },
         // The Start menu shortcut of a running Sundown opens its window.
-        Command::Run { video: None, .. } | Command::Help => {
+        Command::Run(None) | Command::Help => {
             open_settings();
             ExitCode::SUCCESS
         }
     }
 }
 
-fn run(video: Option<PathBuf>, renderer: Option<Renderer>) -> Result<()> {
+/// The settings, and true when there is a file that cannot be read. Another
+/// program can hold the file for some time while Windows starts.
+fn read_config() -> (Config, bool) {
+    for _ in 0..10 {
+        match Config::load() {
+            Ok(config) => return (config, false),
+            Err(error) => {
+                log!("Cannot read config.ini: {error}");
+                // Bad contents do not change by waiting.
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    (Config::default(), true)
+}
+
+/// Tells the app when another window comes to the front. Unlike the poll, this
+/// also works while Sundown is paused, and it costs nothing in between.
+struct ForegroundHook(HWINEVENTHOOK);
+
+impl ForegroundHook {
+    fn new() -> Self {
+        Self(unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        })
+    }
+}
+
+impl Drop for ForegroundHook {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
+unsafe extern "system" fn on_foreground(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    dispatch(HWND::default(), Event::Foreground);
+}
+
+fn run(video: Option<PathBuf>) -> Result<()> {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if let Some(dir) = config::dir() {
         let _ = std::fs::create_dir_all(&dir);
@@ -379,8 +419,7 @@ fn run(video: Option<PathBuf>, renderer: Option<Renderer>) -> Result<()> {
         }
     }
     let _apartment = Apartment::enter()?;
-    let config = Config::load();
-    let renderer = renderer.unwrap_or(config.renderer);
+    let (config, unread) = read_config();
 
     let hwnd = unsafe {
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
@@ -411,7 +450,7 @@ fn run(video: Option<PathBuf>, renderer: Option<Renderer>) -> Result<()> {
             None,
         )?
     };
-    let app = App::new(hwnd, config, renderer)?;
+    let app = App::new(hwnd, config, unread)?;
     APP.with_borrow_mut(|slot| *slot = Some(app));
     // Before Start, events only update state. So the first open already sees
     // the power and session notifications that arrived during setup.
@@ -421,6 +460,7 @@ fn run(video: Option<PathBuf>, renderer: Option<Renderer>) -> Result<()> {
     pump_pending();
     drain(hwnd);
     dispatch(hwnd, Event::Start);
+    let _foreground = ForegroundHook::new();
     if with_app(|app| app.current_video().is_none()).unwrap_or(false) && settings_exe().is_some() {
         open_settings();
     }
@@ -456,24 +496,38 @@ fn pump_pending() {
 
 /// Runs `event` now, or queues it if the app is busy further up this thread's
 /// stack (COM calls and modal loops can dispatch messages re-entrantly).
-fn dispatch(hwnd: HWND, event: Event) {
-    let deferred = APP.with(|cell| match cell.try_borrow_mut() {
+/// Returns false when the event ran and could not do its work.
+fn dispatch(hwnd: HWND, event: Event) -> bool {
+    let result = APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut slot) => match slot.as_mut() {
-            Some(app) => {
-                app.handle(event);
-                None
-            }
-            None => Some(event),
+            Some(app) => Ok(app.handle(event)),
+            None => Err(event),
         },
-        Err(_) => Some(event),
+        Err(_) => Err(event),
     });
-    if let Some(event) = deferred
-        && !matches!(event, Event::Tick)
-        && !STOPPING.get()
-    {
+    let event = match result {
+        Ok(done) => return done,
+        Err(event) => event,
+    };
+    if !matches!(event, Event::Tick | Event::Foreground) && !STOPPING.get() {
         PENDING.with_borrow_mut(|pending| pending.push(event));
         let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_DRAIN, WPARAM(0), LPARAM(0)) };
     }
+    true
+}
+
+/// Runs a command from another process and tells it the result. A busy app
+/// takes no command, because the sender could not learn how it ended.
+fn answer(hwnd: HWND, command: impl FnOnce() -> bool) -> LRESULT {
+    let modal = Modal::enter(hwnd);
+    let free = APP.with(|cell| cell.try_borrow_mut().is_ok_and(|slot| slot.is_some()));
+    LRESULT(if modal.is_none() || !free {
+        REPLY_BUSY
+    } else if command() {
+        REPLY_DONE
+    } else {
+        REPLY_FAILED
+    })
 }
 
 fn drain(hwnd: HWND) {
@@ -511,7 +565,9 @@ fn open_settings() {
 fn choose_video(hwnd: HWND) {
     let current = with_app(|app| app.current_video().map(Path::to_path_buf)).flatten();
     match dialog::choose_video(hwnd, current.as_deref()) {
-        Ok(Some(path)) => dispatch(hwnd, Event::Video(path)),
+        Ok(Some(path)) => {
+            dispatch(hwnd, Event::Video(path));
+        }
         Ok(None) => {}
         Err(error) => log!("File dialog failed: {error}"),
     }
@@ -526,7 +582,9 @@ fn choose_playlist(hwnd: HWND) {
     })
     .flatten();
     match dialog::choose_folder(hwnd, current.as_deref()) {
-        Ok(Some(folder)) => dispatch(hwnd, Event::Playlist(Some(folder))),
+        Ok(Some(folder)) => {
+            dispatch(hwnd, Event::Playlist(Some(folder)));
+        }
         Ok(None) => {}
         Err(error) => log!("Folder dialog failed: {error}"),
     }
@@ -659,42 +717,46 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
 }
 
 /// Runs a menu command. `WM_COMMAND` from the settings window also comes here.
-fn run_command(hwnd: HWND, command: u32) {
-    match command {
-        ID_SETTINGS => open_settings(),
-        ID_CHOOSE => choose_video(hwnd),
-        ID_PAUSE => dispatch(hwnd, Event::TogglePause),
-        ID_PAUSE_ON => dispatch(hwnd, Event::SetPaused(true)),
-        ID_RESUME => dispatch(hwnd, Event::SetPaused(false)),
-        ID_SAVER => dispatch(hwnd, Event::ToggleSaverPause),
-        ID_AUTOSTART => app::toggle_autostart(),
-        ID_NEXT => dispatch(hwnd, Event::NextVideo),
-        ID_PLAYLIST => choose_playlist(hwnd),
-        ID_PLAYLIST_OFF => dispatch(hwnd, Event::Playlist(None)),
-        ID_STILL => dispatch(hwnd, Event::UseStill),
-        ID_RESTORE => dispatch(hwnd, Event::RestoreWallpaper),
-        ID_ADD_APP => {
-            if let Some(name) = with_app(|app| app.last_app().map(str::to_owned)).flatten() {
-                dispatch(hwnd, Event::ToggleApp(name));
-            }
+/// Returns false when it could not do its work, or when there is no such id.
+fn run_command(hwnd: HWND, command: u32) -> bool {
+    let event = match command {
+        ID_SETTINGS => {
+            open_settings();
+            return true;
         }
-        ID_EXIT => {
-            let _ = unsafe { DestroyWindow(hwnd) };
+        ID_CHOOSE => {
+            choose_video(hwnd);
+            return true;
         }
-        _ => {
-            if let Some((minutes, _)) = command
-                .checked_sub(ID_INTERVALS)
-                .and_then(|index| INTERVALS.get(index as usize))
-            {
-                dispatch(hwnd, Event::PlaylistMinutes(*minutes));
-            } else if let Some(index) = command.checked_sub(ID_APPS)
-                && let Some(name) =
-                    with_app(|app| app.pause_apps().get(index as usize).cloned()).flatten()
-            {
-                dispatch(hwnd, Event::ToggleApp(name));
-            }
+        ID_PLAYLIST => {
+            choose_playlist(hwnd);
+            return true;
         }
-    }
+        ID_AUTOSTART => return app::toggle_autostart(),
+        ID_EXIT => return unsafe { DestroyWindow(hwnd) }.is_ok(),
+        ID_PAUSE => Some(Event::TogglePause),
+        ID_PAUSE_ON => Some(Event::SetPaused(true)),
+        ID_RESUME => Some(Event::SetPaused(false)),
+        ID_SAVER => Some(Event::ToggleSaverPause),
+        ID_NEXT => Some(Event::NextVideo),
+        ID_PLAYLIST_OFF => Some(Event::Playlist(None)),
+        ID_STILL => Some(Event::UseStill),
+        ID_RESTORE => Some(Event::RestoreWallpaper),
+        ID_ADD_APP => with_app(|app| app.last_app().map(str::to_owned))
+            .flatten()
+            .map(Event::ToggleApp),
+        ID_APPS.. => with_app(|app| {
+            let index = (command - ID_APPS) as usize;
+            app.pause_apps().get(index).cloned()
+        })
+        .flatten()
+        .map(Event::ToggleApp),
+        _ => command
+            .checked_sub(ID_INTERVALS)
+            .and_then(|index| INTERVALS.get(index as usize))
+            .map(|(minutes, _)| Event::PlaylistMinutes(*minutes)),
+    };
+    event.is_some_and(|event| dispatch(hwnd, event))
 }
 
 fn on_tray(hwnd: HWND, event: u32, anchor: WPARAM) {
@@ -752,28 +814,13 @@ unsafe fn copied_text(lparam: LPARAM) -> Option<(usize, OsString)> {
 /// Runs a command that carries text. Returns false when it cannot work, so the
 /// sender can report the failure too.
 fn run_text_command(hwnd: HWND, kind: usize, text: OsString) -> bool {
-    let path = PathBuf::from(&text);
-    match kind {
-        COPY_VIDEO if path.is_absolute() => {
-            // A missing file is reported and ignored by the app.
-            let exists = path.is_file();
-            dispatch(hwnd, Event::Video(path));
-            exists
-        }
-        COPY_PLAYLIST if path.is_absolute() => {
-            let exists = path.is_dir();
-            dispatch(hwnd, Event::Playlist(Some(path)));
-            exists
-        }
-        COPY_TOGGLE_APP => match text.to_str().and_then(app::exe_name) {
-            Some(name) => {
-                dispatch(hwnd, Event::ToggleApp(name));
-                true
-            }
-            None => false,
-        },
-        _ => false,
-    }
+    let event = match kind {
+        COPY_VIDEO if Path::new(&text).is_absolute() => Some(Event::Video(text.into())),
+        COPY_PLAYLIST if Path::new(&text).is_absolute() => Some(Event::Playlist(Some(text.into()))),
+        COPY_TOGGLE_APP => text.to_str().and_then(app::exe_name).map(Event::ToggleApp),
+        _ => None,
+    };
+    event.is_some_and(|event| dispatch(hwnd, event))
 }
 
 /// Reads one `POWERBROADCAST_SETTING` without reading past a 1-byte field.
@@ -801,10 +848,15 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_TIMER => {
-            match wparam.0 {
-                TIMER_POLL => dispatch(hwnd, Event::Tick),
-                TIMER_RELEASE => dispatch(hwnd, Event::Release),
-                _ => {}
+            let event = match wparam.0 {
+                TIMER_POLL => Some(Event::Tick),
+                TIMER_RELEASE => Some(Event::Release),
+                TIMER_MISSING => Some(Event::Missing),
+                TIMER_CONFIG => Some(Event::ReadConfig),
+                _ => None,
+            };
+            if let Some(event) = event {
+                dispatch(hwnd, event);
             }
             LRESULT(0)
         }
@@ -812,12 +864,10 @@ unsafe extern "system" fn window_proc(
             on_tray(hwnd, lparam.0 as u32 & 0xffff, wparam);
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let modal = Modal::enter(hwnd);
-            if modal.is_some() {
-                run_command(hwnd, wparam.0 as u32 & 0xffff);
-            }
-            LRESULT(isize::from(modal.is_some()))
+        WM_COMMAND => answer(hwnd, || run_command(hwnd, wparam.0 as u32 & 0xffff)),
+        WM_APP_MEDIA_OPENED => {
+            dispatch(hwnd, Event::MediaOpened(wparam.0));
+            LRESULT(0)
         }
         WM_APP_MEDIA_FAILED => {
             dispatch(hwnd, Event::MediaFailed(wparam.0));
@@ -832,9 +882,10 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_COPYDATA => {
-            let done = unsafe { copied_text(lparam) }
-                .is_some_and(|(kind, text)| run_text_command(hwnd, kind, text));
-            LRESULT(isize::from(done))
+            let text = unsafe { copied_text(lparam) };
+            answer(hwnd, || {
+                text.is_some_and(|(kind, text)| run_text_command(hwnd, kind, text))
+            })
         }
         WM_CLOSE => {
             // Never destroy the window under a modal loop (menu or dialog).
@@ -921,10 +972,7 @@ mod tests {
             Some(Control::Every(ID_INTERVALS + 2))
         );
         assert!(matches!(parse(&["--stop"]), Ok(Command::Stop)));
-        assert!(matches!(
-            parse(&[r"D:\a.mp4"]),
-            Ok(Command::Run { video: Some(_), .. })
-        ));
+        assert!(matches!(parse(&[r"D:\a.mp4"]), Ok(Command::Run(Some(_)))));
     }
 
     #[test]
@@ -936,6 +984,7 @@ mod tests {
             &["--pause", "--next"],
             &["--next", r"D:\a.mp4"],
             &["--unknown"],
+            &["--media-engine"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

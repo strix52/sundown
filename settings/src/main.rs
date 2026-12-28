@@ -3,19 +3,8 @@
 //! The window of Sundown. It holds no settings of its own: it shows what
 //! `sundown.exe` reports and sends it commands. Closing it frees all its memory.
 
-#[path = "../../app/src/config.rs"]
-#[allow(dead_code)]
-mod config;
-#[path = "../../app/src/dialog.rs"]
-mod dialog;
 mod icons;
 mod link;
-#[path = "../../app/src/playlist.rs"]
-#[allow(dead_code)]
-mod playlist;
-#[path = "../../app/src/protocol.rs"]
-#[allow(dead_code)]
-mod protocol;
 mod thumbnail;
 mod view;
 

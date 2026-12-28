@@ -272,7 +272,10 @@ impl Uncovered {
 
 unsafe extern "system" fn cover_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let search = unsafe { &mut *(lparam.0 as *mut Cover) };
-    if hwnd == search.shell || is_desktop_class(hwnd) {
+    // Explorer also keeps hidden WorkerW windows, above visible programs.
+    if hwnd == search.shell
+        || (unsafe { IsWindowVisible(hwnd) }.as_bool() && is_desktop_class(hwnd))
+    {
         return false.into();
     }
     if let Some(bounds) = unsafe { opaque_bounds(hwnd, &search.uncovered) } {

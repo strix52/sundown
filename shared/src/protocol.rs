@@ -1,5 +1,4 @@
-//! What `sundown.exe` and `sundown-settings.exe` say to each other. Both compile
-//! this file.
+//! What `sundown.exe` and `sundown-settings.exe` say to each other.
 //!
 //! Commands go to the hidden control window as `WM_COMMAND` ids, or as
 //! `WM_COPYDATA` when they carry text. The status comes back as that window's
@@ -19,6 +18,11 @@ pub const COPY_PLAYLIST: usize = 0x4c57_0002;
 pub const COPY_TOGGLE_APP: usize = 0x4c57_0003;
 pub const COPY_MAX_BYTES: usize = 64 * 1024;
 
+/// Answers to both messages.
+pub const REPLY_BUSY: isize = 0;
+pub const REPLY_DONE: isize = 1;
+pub const REPLY_FAILED: isize = 2;
+
 pub const ID_PAUSE: u32 = 2;
 pub const ID_AUTOSTART: u32 = 3;
 pub const ID_EXIT: u32 = 4;
@@ -28,9 +32,7 @@ pub const ID_PLAYLIST_OFF: u32 = 8;
 pub const ID_STILL: u32 = 9;
 pub const ID_RESTORE: u32 = 10;
 /// Unlike `ID_PAUSE`, these do not depend on the current state.
-#[allow(dead_code, reason = "used by sundown.exe")]
 pub const ID_PAUSE_ON: u32 = 13;
-#[allow(dead_code, reason = "used by sundown.exe")]
 pub const ID_RESUME: u32 = 14;
 /// One id per entry of `INTERVALS`.
 pub const ID_INTERVALS: u32 = 100;
