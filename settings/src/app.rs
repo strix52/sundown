@@ -381,8 +381,11 @@ impl App {
     }
 
     fn show(&mut self, reading: Reading) {
-        self.running
-            .retain(|(_, ended)| ended.is_none_or(|number| number > reading.ran));
+        // While the settings file cannot be read, a switch can show its old value.
+        let unread = reading.now.problem.is_some();
+        self.running.retain(|(command, ended)| {
+            ended.is_none_or(|number| number > reading.ran) || unread && command.switches()
+        });
         let mut now = *reading.now;
         if self.now.folder == now.folder {
             now.videos = self.now.videos.clone();
@@ -881,6 +884,11 @@ impl App {
     }
 
     fn focus_on(&mut self, id: Id) {
+        if let (Id::Menu(index), Some(menu)) = (id, &mut self.menu) {
+            menu.at = Some(index);
+            self.keys = true;
+            return self.redraw();
+        }
         let Some(control) = self.page.control(id) else {
             return;
         };
