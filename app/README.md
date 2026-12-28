@@ -156,6 +156,7 @@ Same PC and display. `cargo fmt --check` and clippy are clean in all three crate
 | Use this frame, Restore mine | The Windows wallpaper changed and came back, each in about 0.6 seconds. |
 | Change the Windows theme while the window is open | The window changed to light and back to dark. |
 | Drag from Explorer | A video and a folder were taken. A text file was refused. |
+| `config.ini` locked or broken | An error line. A window that opened during the lock hid the settings, and showed them once the lock was gone. |
 | Memory | 27 MB private with small folders. |
 
 Not tested: a real sign-in, a screen reader, a high contrast theme, more than one display.
