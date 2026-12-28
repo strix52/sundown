@@ -29,7 +29,17 @@ Sundown plays a looping video behind your desktop icons. It pauses when windows 
 
 3. Choose a video in the window that opens, or drag one onto it.
 
-This installs to `%LOCALAPPDATA%\Programs\Sundown` and adds a Start menu shortcut. `-Autostart` makes Sundown start when you sign in, and you can change that later in the window or the tray menu. No admin rights are needed. To uninstall, run the script with `-Uninstall`; your settings are kept.
+This installs to `%LOCALAPPDATA%\Programs\Sundown` and adds a Start menu shortcut. `-Autostart` makes Sundown start when you sign in, and you can change that later in the window or the tray menu. No admin rights are needed.
+
+To update, unzip the new version and run `install.ps1` from it. It stops the running copy, replaces it and starts the new one. Your settings and your sign-in choice stay.
+
+To uninstall, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+```
+
+This removes the programs, the Start menu shortcut and the sign-in entry. Your settings stay in `%APPDATA%\Sundown`; delete that folder if you do not want them.
 
 > [!NOTE]
 > The exe files are not signed, so SmartScreen may warn you on the first run. Click **More info**, then **Run anyway**.
@@ -46,7 +56,8 @@ You can also run `sundown.exe` from any folder without installing it. Keep `sund
 - Pauses when windows together cover 95% of the desktop, including tiled layouts in komorebi
 - Shows the reason for a pause in the window and in the tray tooltip, which reads for example `Paused (covered)`
 - Plays a video or a folder that you drag onto the window
-- Plays a folder of videos in turn, changing every 10 minutes, 30 minutes, hour or day, or only when you click **Next**
+- Plays a folder of videos in turn, changing every 10 minutes, 30 minutes, hour or day, or only when you click **Next**. `clip 2` comes before `clip 10`
+- Looks again for a video that is missing, for example on a drive that connects late, and plays it when it is there
 - Pauses while a program you pick is in front, at any window size
 - Can set the current frame as your Windows wallpaper, so the desktop looks the same before Sundown starts, and can restore the old one
 - Can pause while Energy Saver is on (off by default)
@@ -56,7 +67,7 @@ You can also run `sundown.exe` from any folder without installing it. Keep `sund
 
 ### From the tray
 
-Left-click the icon to pause or resume, and right-click it for the menu. The icon is orange when playing, blue when paused and gray when no video is set or the video can't be played.
+Left-click the icon to pause or resume, and right-click it for the menu. The icon is orange when playing, blue when paused and gray when no video is set, the video can't be played, or Sundown waits for the desktop.
 
 ### From a terminal
 
@@ -71,6 +82,8 @@ sundown.exe --resume
 sundown.exe --status | Out-Host  # state, pause reason, video, folder and timer
 sundown.exe --stop               # exit
 ```
+
+The exit code is 0 for done, 1 for failed or not running, and 2 for wrong usage. If the tray menu or a file dialog of Sundown is open, a command fails with a "busy" message. Close it and try again. `--stop` instead waits up to 10 seconds. [Details](app/README.md#run)
 
 ### Video formats
 
@@ -90,7 +103,7 @@ From the Wallpaper Engine Workshop, **Video** items work because they are MP4 fi
 | The session is locked or disconnected | `WTSRegisterSessionNotification` |
 | The display is off | `GUID_CONSOLE_DISPLAY_STATE` |
 | Energy Saver or Battery Saver is on (optional) | `GUID_ENERGY_SAVER_STATUS`, `GUID_POWER_SAVING_STATUS` |
-| A program from your app rules is in front | The foreground window, in the same 250 ms check |
+| A program from your app rules is in front | The foreground window, when it changes and in the same 250 ms check |
 | You paused it | Tray icon or window |
 
 ### Memory and power
@@ -141,10 +154,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 On the laptop above, a first build took 60 to 95 seconds for `sundown.exe` and 12 minutes for the settings window, most of it GPUI's dependencies.
 
+The repo has three Rust crates. Each has its own `Cargo.lock`, and there is no workspace.
+
 | Folder | Content |
 | --- | --- |
 | [`app/`](app) | `sundown.exe`: playback, pause rules, tray icon |
 | [`settings/`](settings) | `sundown-settings.exe`: the window |
+| [`shared/`](shared) | Library that both programs use: settings file, commands, video list, file dialogs |
 | [`docs/`](docs/README.md) | Research, benchmarks and plans |
 | [`trial/`](trial) | Measurement scripts and raw data |
 
@@ -157,7 +173,9 @@ On the laptop above, a first build took 60 to 95 seconds for `sundown.exe` and 1
 - Resuming partway through a video uses about 90 MB more memory than playing from the start. That extra memory is freed the next time the decoder closes.
 - Some Store apps show up in app rules as `applicationframehost.exe`, because Windows hosts them in that process.
 
-Settings are in `%APPDATA%\Sundown\config.ini`, and the log is `wallpaper.log` in the same folder. Please attach it when you [open an issue](https://github.com/strix52/sundown/issues).
+Settings are in `%APPDATA%\Sundown\config.ini`, and the log is `wallpaper.log` in the same folder. The log of the run before is `wallpaper.old.log`. If Sundown crashed, that is the one with the reason once you have started it again. Please attach both when you [open an issue](https://github.com/strix52/sundown/issues).
+
+If Sundown cannot read `config.ini`, it starts with the default settings. It renames the file to `config.ini.bad` before it saves new ones, so you can still repair it.
 
 ## Credits
 

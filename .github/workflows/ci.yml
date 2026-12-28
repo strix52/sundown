@@ -1,0 +1,67 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Debug info only makes the build and the cache larger here.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+        working-directory: shared
+      - run: cargo fmt --check
+        if: ${{ !cancelled() }}
+        working-directory: app
+      # The settings window has its own toolchain, in rust-toolchain.toml.
+      - run: |
+          rustup toolchain install --no-self-update
+          cargo fmt --check
+        if: ${{ !cancelled() }}
+        working-directory: settings
+
+  # One job for each crate, so that the small ones do not wait for GPUI.
+  test:
+    name: test ${{ matrix.crate }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [shared, app, settings]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The stable version of the runner, or the version in rust-toolchain.toml.
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.crate }}
+          key: ${{ matrix.crate }}
+          # Pull requests read the cache of main and do not fill the 10 GB limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked -- -D warnings
+      - run: cargo test --locked
+        if: ${{ !cancelled() }}
