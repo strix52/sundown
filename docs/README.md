@@ -13,6 +13,7 @@ Sundown was called Lull until 0.3.0. These notes record how it was chosen and me
 | [scene-web-procedural-research.md](scene-web-procedural-research.md) | Shader, Scene and Web wallpapers: cost and options |
 | [plan-0.2.md](plan-0.2.md) | Planned fixes and features, and later options for web and Live2D |
 | [plan-0.3.md](plan-0.3.md) | The settings window: why it is a separate program, and how it talks to Sundown |
+| [settings-window.md](settings-window.md) | Why the settings window changed from GPUI to a native one in 0.5.0 |
 | [review-0.4.md](review-0.4.md) | Full technical review of 0.4.0: baseline, verified bugs, optimizations, and architecture options |
 | [coverage-poll.md](coverage-poll.md) | What the 250 ms check for covered desktops costs, compared with window events |
 | [validation.md](validation.md) | The original experiment plan and acceptance gates |

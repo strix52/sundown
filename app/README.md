@@ -1,6 +1,6 @@
 # Sundown tray app: build notes and test log
 
-Status 2026-12-28: the source is at 0.4.1. It puts the code that both programs use in [`../shared`](../shared), removes the Media Engine renderer, and changes how Sundown handles unreadable settings, missing videos and failed commands. 0.4.0 renamed the app from Lull to Sundown and added the commands for scripts. 0.3.0 added the settings window ([../settings](../settings), [plan](../docs/plan-0.3.md)) and a short delay before a released decoder opens again. 0.2.0 added the reboot fix, the kept clip position, the playlist, app rules, the still wallpaper and coverage by tiled windows. 0.2.0 was never released on its own, so 0.3.0 contains both. For what was tested, and what was not, see [Tested](#tested).
+Status 2026-12-28: the source is at 0.5.0. It replaces the GPUI settings window with a native one ([why](../docs/settings-window.md)). 0.4.1 put the code that both programs use in [`../shared`](../shared), removed the Media Engine renderer, and changed how Sundown handles unreadable settings, missing videos and failed commands. 0.4.0 renamed the app from Lull to Sundown and added the commands for scripts. 0.3.0 added the settings window ([../settings](../settings), [plan](../docs/plan-0.3.md)) and a short delay before a released decoder opens again. 0.2.0 added the reboot fix, the kept clip position, the playlist, app rules, the still wallpaper and coverage by tiled windows. 0.2.0 was never released on its own, so 0.3.0 contains both. For what was tested, and what was not, see [Tested](#tested).
 
 This is the minimal product built from the native prototype ([results](../docs/prototype-results.md)). It plays one video as the desktop wallpaper, behind the desktop icons. It uses one process, a tray icon, and no UI framework. The settings window is a separate program. Its only direct dependencies are the `windows` crate and `sundown-shared`, which itself needs only `windows`.
 
@@ -17,19 +17,19 @@ There are three crates, and each has its own `Cargo.lock`: `shared`, `app` and `
 
 ```powershell
 cargo fmt --check
-cargo clippy --locked -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 ```
 
 `.github/workflows/ci.yml` runs the same checks for pull requests and for pushes to `main`.
 
-First build on the owner's i5-12450H laptop: 60-95 s for `sundown.exe`, and 12 min 16 s for `sundown-settings.exe`, including the GPUI dependencies.
+First build on the owner's i5-12450H laptop: 60-95 s for `sundown.exe`, and 48 s for `sundown-settings.exe`.
 
 ## Release
 
 1. Set the new version in `app/Cargo.toml`, `settings/Cargo.toml`, `app/assets/sundown.rc` and `settings/sundown-settings.rc`. Each `.rc` file has it four times.
 2. Build once, so that the `Cargo.lock` files get the new version. Commit them too.
-3. Push a tag such as `v0.4.1`.
+3. Push a tag such as `v0.5.0`.
 
 `.github/workflows/release.yml` stops if the tag and the four files differ. Then it builds both programs and makes a draft release with the zip and `SHA256SUMS.txt`. Write the release notes and publish the draft by hand. The exe files are not signed.
 
@@ -130,13 +130,37 @@ The log is `%APPDATA%\Sundown\wallpaper.log`. Each start makes a new one and kee
 | `../shared/src/config.rs` | Config file and Start with Windows |
 | `../shared/src/playlist.rs` | Videos in a folder, their order, and the next one |
 | `../shared/src/dialog.rs` | File, folder and program chooser |
-| `../settings/src/main.rs` | Settings window: single instance, size, theme |
-| `../settings/src/view.rs` | Everything on the screen |
-| `../settings/src/link.rs` | Reads status, settings and folder in the background, and sends commands |
+| `../settings/src/main.rs` | Settings window: single instance, start |
+| `../settings/src/window.rs` | The Win32 window and its messages |
+| `../settings/src/app.rs` | State of the window, mouse and keyboard, and what each control does |
+| `../settings/src/page.rs` | Layout: which controls there are, and where |
+| `../settings/src/paint.rs`, `theme.rs` | Drawing with Direct2D, and the light, dark and high contrast colors |
+| `../settings/src/link.rs` | What Sundown reports, and the commands to it |
+| `../settings/src/work.rs` | Background threads for reads, commands and thumbnails |
 | `../settings/src/thumbnail.rs` | Video thumbnails from Windows, cut to the size of the tile |
-| `../settings/src/icons.rs` | Icons of the settings window |
+| `../settings/src/drop.rs` | Drop a video or a folder on the window |
+| `../settings/src/uia.rs` | Controls for screen readers (UI Automation) |
+| `../settings/examples/fake_sundown.rs` | A stand-in for Sundown, for tests of the window with the `driver` feature |
 
 ## Tested
+
+### 0.5.0, 2026-12-28
+
+Same PC and display. `cargo fmt --check` and clippy are clean in all three crates. The unit tests pass: 22 in `app`, 13 in `shared` and 23 in `settings`. A script operated the release build of the native settings window through UI Automation and the mouse, with the release build of `sundown.exe` and its own `APPDATA`.
+
+| Check | Result |
+| --- | --- |
+| Start Sundown without `sundown.exe` next to the window | An error line. It went away when Sundown started. |
+| Pause, Resume, Next, Energy Saver switch | Each one changed `config.ini` and the window. |
+| Start with Windows, off and on | The Run value was removed, then written again. |
+| Use this frame, Restore mine | The Windows wallpaper changed and came back, each in about 0.6 seconds. |
+| Change the Windows theme while the window is open | The window changed to light and back to dark. |
+| Drag from Explorer | A video and a folder were taken. A text file was refused. |
+| `config.ini` locked or broken | An error line. A window that opened during the lock hid the settings, and showed them once the lock was gone. |
+| UI Automation | Focus on request worked. No focus was reported while another window was in front. A held tile stayed the same video after a file was added before it. |
+| Memory | 26 MB private with small folders. |
+
+Not tested: a real sign-in, a screen reader, a high contrast theme, more than one display.
 
 ### 0.4.1, 2026-12-28
 

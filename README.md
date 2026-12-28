@@ -134,13 +134,13 @@ Sundown runs the WinRT `MediaPlayer` in frame-server mode. It copies each decode
 
 After 20 seconds paused, Sundown closes the `MediaPlayer` and trims the D3D device but keeps the window and the swap chain, so the last frame remains visible. To resume, it opens a new player, seeks to the saved position and waits for the seek to finish before it shows new frames.
 
-The settings window is built with [GPUI](https://www.gpui.rs), the UI framework from the Zed editor. It sends window messages to `sundown.exe`, which is the only process that writes the settings file.
+The settings window is a plain Win32 window drawn with Direct2D. It sends window messages to `sundown.exe`, which is the only process that writes the settings file.
 
 More detail: [build notes and test log](app/README.md) · [design notes and benchmarks](docs/README.md)
 
 ## Build from source
 
-You need the MSVC build tools and [rustup](https://rustup.rs). `sundown.exe` builds with Rust 1.88 or later. The window needs Rust 1.100.1, which rustup selects from `settings/rust-toolchain.toml`.
+You need the MSVC build tools and [rustup](https://rustup.rs). Both programs need Rust 1.88 or later.
 
 ```powershell
 git clone https://github.com/strix52/sundown
@@ -152,7 +152,7 @@ cd ..
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-On the laptop above, a first build took 60 to 95 seconds for `sundown.exe` and 12 minutes for the settings window, most of it GPUI's dependencies.
+On the laptop above, a first build took 60 to 95 seconds for `sundown.exe` and about 50 seconds for the settings window.
 
 The repo has three Rust crates. Each has its own `Cargo.lock`, and there is no workspace.
 
@@ -183,4 +183,4 @@ The clips in the screenshots are from Pixabay, by Qika_Nugroho, MrBones03, tommy
 
 ## License
 
-[MIT](LICENSE). The settings window contains GPUI and other open-source libraries, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). Both programs contain open-source libraries, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
