@@ -6,12 +6,31 @@ use std::path::{Path, PathBuf};
 use sundown_shared::client::{self, Reply};
 use sundown_shared::config::{self, Config};
 use sundown_shared::protocol::{
-    COPY_TOGGLE_APP, ID_AUTOSTART, ID_PAUSE_ON, ID_RESUME, ID_SAVER, Status,
+    COPY_PLAYLIST, COPY_TOGGLE_APP, COPY_VIDEO, ID_AUTOSTART, ID_PAUSE_ON, ID_RESUME, ID_SAVER,
+    Status,
 };
+
+/// The control window of Sundown.
+fn find() -> Option<windows::Win32::Foundation::HWND> {
+    // For UI checks: a stand-in, so that no test reaches the real Sundown.
+    #[cfg(feature = "driver")]
+    if let Some(hwnd) = std::env::var_os("SUNDOWN_CONTROL") {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+        let hwnd = hwnd.to_str()?.parse::<isize>().ok()?;
+        let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        let expected: u32 = std::env::var("SUNDOWN_CONTROL_PID").ok()?.parse().ok()?;
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        return (thread != 0 && pid == expected).then_some(hwnd);
+    }
+    client::find()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Link {
     #[default]
+    Checking,
     NotRunning,
     /// Sundown 0.2 or older: it takes no commands from this window.
     TooOld,
@@ -52,7 +71,7 @@ impl Snapshot {
                 Some(format!("Cannot read the settings of Sundown: {error}")),
             ),
         };
-        let (link, status) = match client::find() {
+        let (link, status) = match find() {
             None => (Link::NotRunning, None),
             Some(hwnd) => match client::status(hwnd) {
                 Some(status) => (Link::Ready, Some(status)),
@@ -87,6 +106,15 @@ impl Snapshot {
             Err(error) => (Vec::new(), Some(format!("Cannot read the folder: {error}"))),
         };
     }
+
+    /// True when the user paused. Sundown knows best: it can be paused without
+    /// a saved setting.
+    pub fn paused(&self) -> bool {
+        match self.link {
+            Link::Ready => self.status.reason == "manual",
+            _ => self.config.paused,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +123,7 @@ pub enum Command {
     Id(u32),
     /// A `WM_COPYDATA` kind from `protocol`, with its text.
     Text(usize, std::ffi::OsString),
+    Drop(PathBuf),
     /// Starts `sundown.exe` from this program's folder.
     Start,
 }
@@ -117,7 +146,7 @@ impl Command {
         if let Self::Start = self {
             return start();
         }
-        let hwnd = client::find().ok_or("Sundown is not running.")?;
+        let hwnd = find().ok_or("Sundown is not running.")?;
         let (reply, failure) = match self {
             Self::Id(id) => (
                 client::command(hwnd, id),
@@ -132,6 +161,17 @@ impl Command {
                 client::text(hwnd, kind, &text),
                 format!("Sundown cannot use {}.", text.to_string_lossy()),
             ),
+            Self::Drop(path) => {
+                let kind = if path.is_dir() {
+                    COPY_PLAYLIST
+                } else {
+                    COPY_VIDEO
+                };
+                (
+                    client::text(hwnd, kind, path.as_os_str()),
+                    format!("Sundown cannot use {}.", path.display()),
+                )
+            }
             Self::Start => return Ok(()),
         };
         match reply {
@@ -155,7 +195,7 @@ fn start() -> Result<(), String> {
     // Its window appears a moment later.
     for _ in 0..60 {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        if client::find().and_then(client::status).is_some() {
+        if find().and_then(client::status).is_some() {
             return Ok(());
         }
     }

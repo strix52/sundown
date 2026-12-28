@@ -1,26 +1,45 @@
 [package]
 name = "sundown-settings"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 publish = false
 
+# Not part of any other workspace.
+[workspace]
+
 [features]
-# In-process screenshots and input for UI checks. Debug builds only.
-driver = ["gpui-kit/driver"]
+# For UI checks only: a chosen Sundown window, theme, size and scroll position.
+driver = []
 
 [build-dependencies]
 embed-resource = "3"
 
 [dependencies]
-gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
-image = { version = "0.25", default-features = false }
 sundown-shared = { path = "../shared" }
+# Parts of the `windows` crate. Its `implement` macro needs the name of the first.
+windows-core = "0.62.2"
+windows-numerics = "0.3.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
