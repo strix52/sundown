@@ -13,6 +13,7 @@ Sundown was called Lull until 0.3.0. These notes record how it was chosen and me
 | [scene-web-procedural-research.md](scene-web-procedural-research.md) | Shader, Scene and Web wallpapers: cost and options |
 | [plan-0.2.md](plan-0.2.md) | Planned fixes and features, and later options for web and Live2D |
 | [plan-0.3.md](plan-0.3.md) | The settings window: why it is a separate program, and how it talks to Sundown |
+| [review-0.4.md](review-0.4.md) | Full technical review of 0.4.0: baseline, verified bugs, optimizations, and architecture options |
 | [validation.md](validation.md) | The original experiment plan and acceptance gates |
 
 The PowerShell harness used for the measurements is in [`../trial`](../trial). The result JSON and CSV files next to it are the raw data the notes cite. Binaries, screenshots and PresentMon captures are not in the repo.
