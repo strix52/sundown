@@ -69,6 +69,8 @@ pub enum Event {
     TogglePause,
     SetPaused(bool),
     ToggleSaverPause,
+    /// The file has a video that this PC can open.
+    MediaOpened(usize),
     MediaFailed(usize),
     DeviceLost(usize),
     TaskbarCreated,
@@ -157,6 +159,8 @@ pub struct App {
     release_armed: bool,
     /// Spaces out attempts to get a window on the desktop.
     attach: Backoff,
+    /// The current series of failed attempts is in the log.
+    attach_logged: bool,
     status: String,
     /// The last status given to the settings window.
     published: String,
@@ -228,6 +232,7 @@ impl App {
             polling: false,
             release_armed: false,
             attach: Backoff::default(),
+            attach_logged: false,
             status: String::new(),
             published: String::new(),
             coverage: Coverage::default(),
@@ -375,6 +380,11 @@ impl App {
                 );
                 return self.save();
             }
+            Event::MediaOpened(generation) => {
+                if generation == self.generation && self.active.is_some() {
+                    self.opened();
+                }
+            }
             Event::MediaFailed(generation) => {
                 if generation == self.generation && self.active.is_some() {
                     self.playback_failed("The video could not be played.");
@@ -507,10 +517,7 @@ impl App {
             (Step::Reopen, Some(active)) => {
                 log!("Reopening decoder; {}", Memory);
                 match active.player.reopen(self.generation) {
-                    Ok(()) => {
-                        active.paused = false;
-                        self.opened();
-                    }
+                    Ok(()) => active.paused = false,
                     Err(error) => self.open_again(&error),
                 }
             }
@@ -623,17 +630,29 @@ impl App {
     /// playlist, or when every video in it has failed in a row.
     fn playback_failed(&mut self, message: &str) {
         self.playlist_failures += 1;
+        let current = self.config.video.clone();
         let more = self
             .config
             .playlist
             .as_deref()
             .and_then(|folder| playlist::videos(folder).ok())
-            .is_some_and(|videos| self.playlist_failures < videos.len());
+            .is_some_and(|videos| {
+                // A video that is no longer in the folder failed on top of those.
+                let listed = current
+                    .as_deref()
+                    .is_some_and(|video| playlist::contains(&videos, video));
+                self.playlist_failures < videos.len() + usize::from(!listed)
+            });
         if more {
             log!("Skipped: {message}");
         }
-        if !(more && self.play_next()) {
-            self.fail(message);
+        if more && self.play_next() {
+            return;
+        }
+        self.fail(message);
+        // Its drive can come back, also after it was lost during playback.
+        if !current.is_some_and(|video| video.is_file()) {
+            self.wait_for_missing(MISSING_MS);
         }
     }
 
@@ -693,9 +712,6 @@ impl App {
         };
         if !path.is_file() {
             self.playback_failed(&format!("Video not found: {}", path.display()));
-            if self.failed {
-                self.wait_for_missing(MISSING_MS);
-            }
             return;
         }
         let now = Instant::now();
@@ -706,12 +722,15 @@ impl App {
             Ok(desktop) => desktop,
             Err(error) => {
                 // A later poll tick tries again, for example while Explorer starts.
-                if self.attach.failed(now) {
+                self.attach.failed(now);
+                if !self.attach_logged {
+                    self.attach_logged = true;
                     log!("Desktop attach failed: {error}");
                 }
                 return;
             }
         };
+        self.attach_logged = false;
         self.generation = self.generation.wrapping_add(1);
         let (hwnd, width, height) = (desktop.hwnd, desktop.width, desktop.height);
         let start = self.resume_at;
@@ -721,7 +740,6 @@ impl App {
             Ok(player) => {
                 log!("Opened renderer on {width}x{height}");
                 self.resume_at = None;
-                self.opened();
                 self.active = Some(Active {
                     player,
                     desktop,
@@ -734,7 +752,7 @@ impl App {
         }
     }
 
-    /// Saves a newly chosen video once a player has opened it.
+    /// Saves a newly chosen video once Windows has opened it.
     fn opened(&mut self) {
         if self.unsaved_video {
             self.unsaved_video = false;

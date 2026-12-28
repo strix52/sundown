@@ -311,6 +311,20 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_fails_leaves_the_old_file() {
+        let folder = Folder::new("blocked");
+        let old = Config {
+            video: Some(PathBuf::from(r"D:\a.mp4")),
+            ..Config::default()
+        };
+        old.save_to(&folder.0).unwrap();
+        // A folder with the name of the temporary file blocks the save.
+        fs::create_dir(folder.0.join("config.ini.tmp")).unwrap();
+        assert!(Config::default().save_to(&folder.0).is_err());
+        assert_eq!(Config::load_from(&folder.0).unwrap(), old);
+    }
+
+    #[test]
     fn waits_for_a_program_that_holds_the_file() {
         use std::os::windows::fs::OpenOptionsExt as _;
 

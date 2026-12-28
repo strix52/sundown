@@ -296,7 +296,10 @@ impl Decoder {
                     if !matches!(size, Some((w, h)) if w > 0 && h > 0) {
                         log!("Frame server: the file has no video track");
                         notify(target, crate::WM_APP_MEDIA_FAILED, generation);
-                    } else if let Some(start) = start {
+                        return Ok(());
+                    }
+                    notify(target, crate::WM_APP_MEDIA_OPENED, generation);
+                    if let Some(start) = start {
                         let seek = session.map_or(Err(E_UNEXPECTED.into()), |session| {
                             session.SetPosition(start)
                         });

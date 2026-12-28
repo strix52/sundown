@@ -51,6 +51,7 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_MEDIA_FAILED: u32 = WM_APP + 2;
 const WM_APP_DRAIN: u32 = WM_APP + 3;
 pub const WM_APP_DEVICE_LOST: u32 = WM_APP + 4;
+pub const WM_APP_MEDIA_OPENED: u32 = WM_APP + 5;
 
 const INSTANCE_MUTEX: PCWSTR = w!("Local\\Sundown.Instance");
 
@@ -353,7 +354,13 @@ fn read_config() -> (Config, bool) {
     for _ in 0..10 {
         match Config::load() {
             Ok(config) => return (config, false),
-            Err(error) => log!("Cannot read config.ini: {error}"),
+            Err(error) => {
+                log!("Cannot read config.ini: {error}");
+                // Bad contents do not change by waiting.
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    break;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -853,6 +860,10 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_COMMAND => answer(hwnd, || run_command(hwnd, wparam.0 as u32 & 0xffff)),
+        WM_APP_MEDIA_OPENED => {
+            dispatch(hwnd, Event::MediaOpened(wparam.0));
+            LRESULT(0)
+        }
         WM_APP_MEDIA_FAILED => {
             dispatch(hwnd, Event::MediaFailed(wparam.0));
             LRESULT(0)

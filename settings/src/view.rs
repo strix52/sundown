@@ -1,6 +1,6 @@
 //! The one screen of the window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,14 +16,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, ExternalPaths, FontWeight, ObjectFit, RenderImage, ScrollHandle,
-    SharedString, Window, div, img, px, relative,
+    AnyElement, AsyncApp, Context, Div, ExternalPaths, FontWeight, ObjectFit, RenderImage,
+    ScrollHandle, SharedString, WeakEntity, Window, div, img, px, relative,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
-use sundown_shared::config::Config;
 use sundown_shared::protocol::*;
 use sundown_shared::{dialog, playlist};
 
@@ -79,8 +78,10 @@ pub struct View {
     /// How many videos of the folder to show.
     limit: usize,
     loading: bool,
-    /// Commands without a result yet.
-    running: Vec<Command>,
+    /// Commands without a result yet. They run one after the other.
+    waiting: VecDeque<Command>,
+    /// Goes up when a command starts and ends, to spot an outdated read.
+    changes: u64,
     scroll: ScrollHandle,
 }
 
@@ -88,34 +89,65 @@ impl View {
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             // The first read adds the videos to the window that is already open.
-            let mut last = Config::default();
-            loop {
-                let config = last.clone();
-                let read = cx
-                    .background_executor()
-                    .spawn(async { Snapshot::read(config) });
-                let now = read.await;
-                last = now.config.clone();
-                if this.update(cx, |this, cx| this.show(now, cx)).is_err() {
-                    break;
-                }
+            while Self::refresh(&this, cx).await.is_ok() {
                 cx.background_executor().timer(REFRESH).await;
             }
         })
         .detach();
         let mut this = Self {
-            now: Snapshot::without_videos(Config::default()),
+            now: Snapshot::without_videos(None),
             error: None,
             picking: false,
             hero: None,
             clips: HashMap::new(),
             limit: CLIPS_FIRST,
             loading: false,
-            running: Vec::new(),
+            waiting: VecDeque::new(),
+            changes: 0,
             scroll: ScrollHandle::new(),
         };
         this.load_thumbnail(cx);
         this
+    }
+
+    /// Reads the state, then the folder. Fails when the window is gone.
+    async fn refresh(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> gpui_kit::Result<()> {
+        let (last, changes) = this.update(cx, |this, _| {
+            let last = this.now.known.then(|| this.now.config.clone());
+            (last, this.changes)
+        })?;
+        let read = cx
+            .background_executor()
+            .spawn(async { Snapshot::without_videos(last) });
+        let mut now = read.await;
+        let Some(folder) = this.update(cx, |this, cx| {
+            // A command came in between, so this can be the state before it.
+            if this.changes != changes {
+                return None;
+            }
+            let folder = now.folder.clone();
+            if this.now.folder == folder {
+                now.videos = this.now.videos.clone();
+                now.folder_problem = this.now.folder_problem.clone();
+            }
+            this.show(now, cx);
+            folder
+        })?
+        else {
+            return Ok(());
+        };
+        let path = folder.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { playlist::videos(&path) });
+        let videos = read.await;
+        this.update(cx, |this, cx| {
+            if this.now.folder.as_ref() == Some(&folder) {
+                let mut now = this.now.clone();
+                now.set_videos(videos);
+                this.show(now, cx);
+            }
+        })
     }
 
     fn show(&mut self, now: Snapshot, cx: &mut Context<Self>) {
@@ -123,38 +155,55 @@ impl View {
             if self.now.folder != now.folder {
                 self.limit = CLIPS_FIRST;
             }
+            if self.now.link != Link::Ready && now.link == Link::Ready {
+                // For example a start that took longer than the wait for it.
+                self.error = None;
+            }
             self.now = now;
             cx.notify();
         }
         self.load_thumbnail(cx);
     }
 
+    /// Sends `command` after the ones before it.
     fn run(&mut self, command: Command, cx: &mut Context<Self>) {
-        // Most commands switch something, so a second click would undo the first.
-        if self.running.contains(&command) && command != Command::Id(ID_NEXT) {
+        // A second click on a switch that has not moved yet would undo the first.
+        let again = if command.switches() {
+            self.waiting.contains(&command)
+        } else {
+            command != Command::Id(ID_NEXT) && self.waiting.back() == Some(&command)
+        };
+        if again {
             return;
         }
-        self.running.push(command.clone());
         self.error = None;
         cx.notify();
-        let last = self.now.config.clone();
-        let sent = command.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { (sent.run(), Snapshot::read(last)) });
+        self.waiting.push_back(command);
+        if self.waiting.len() > 1 {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let (result, now) = work.await;
-            this.update(cx, |this, cx| {
-                if let Some(at) = this.running.iter().position(|other| *other == command) {
-                    this.running.remove(at);
+            while let Ok(Some(command)) = this.update(cx, |this, _| {
+                this.changes += 1;
+                this.waiting.front().cloned()
+            }) {
+                let work = cx.background_executor().spawn(async move { command.run() });
+                let result = work.await;
+                let done = this.update(cx, |this, cx| {
+                    this.changes += 1;
+                    this.waiting.pop_front();
+                    if let Err(error) = result {
+                        this.error = Some(error.into());
+                        cx.notify();
+                    }
+                    // Does not hold up the next command when the folder is slow.
+                    cx.spawn(async move |this, cx| Self::refresh(&this, cx).await.ok())
+                        .detach();
+                });
+                if done.is_err() {
+                    break;
                 }
-                if let Err(error) = result {
-                    this.error = Some(error.into());
-                    cx.notify();
-                }
-                this.show(now, cx);
-            })
-            .ok();
+            }
         })
         .detach();
     }
@@ -344,7 +393,12 @@ impl View {
             (Link::Ready, State::Failed) => cx.theme().danger,
             _ => cx.theme().muted_foreground,
         };
-        let paused = self.now.config.paused;
+        // Sundown knows best: it can be paused without a saved setting.
+        let paused = if ready {
+            self.now.status.reason == "manual"
+        } else {
+            self.now.config.paused
+        };
 
         let choose = Button::new("choose-video")
             .icon(IconName::FolderOpen)
@@ -494,7 +548,9 @@ impl View {
         let columns = ((space + CLIP_GAP) / (CLIP_WIDTH + CLIP_GAP))
             .floor()
             .max(1.);
-        let width = ((space - CLIP_GAP * (columns - 1.)) / columns).floor();
+        // Lengths round to whole pixels of the display, which can make the row a
+        // little narrower than this. One less keeps the last tile on its row.
+        let width = ((space - CLIP_GAP * (columns - 1.)) / columns).floor() - 1.;
         let clips: Vec<_> = self
             .now
             .videos
@@ -742,10 +798,13 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.ready();
-        let error = self
+        let problems = [&self.now.problem, &self.now.folder_problem];
+        let errors: Vec<SharedString> = self
             .error
             .clone()
-            .or_else(|| self.now.problem.clone().map(Into::into));
+            .into_iter()
+            .chain(problems.into_iter().flatten().map(Into::into))
+            .collect();
         let window_width = f32::from(window.viewport_size().width);
         let wide = window_width >= TWO_COLUMNS;
         let page_width = if wide { PAGE_WIDE } else { PAGE };
@@ -756,9 +815,9 @@ impl Render for View {
             .text_color(cx.theme().foreground)
             .child(TitleBar::new().child(div().text_sm().child("Sundown")))
             // Outside the page, so that it shows at every scroll position.
-            .when_some(error, |window, error| {
+            .when(!errors.is_empty(), |window| {
                 window.child(
-                    div()
+                    v_flex()
                         .w_full()
                         .flex_none()
                         .px(px(PADDING))
@@ -766,7 +825,7 @@ impl Render for View {
                         .text_sm()
                         .bg(cx.theme().danger.opacity(0.12))
                         .text_color(cx.theme().danger)
-                        .child(error),
+                        .children(errors),
                 )
             })
             .child(
@@ -781,8 +840,12 @@ impl Render for View {
                             .track_scroll(&self.scroll)
                             .overflow_y_scroll()
                             .when(ready, |page| {
-                                page.drag_over::<ExternalPaths>(|style, _, _, cx| {
-                                    style.bg(cx.theme().drop_target)
+                                page.drag_over::<ExternalPaths>(|style, paths, _, cx| {
+                                    if paths.paths().first().is_some_and(|path| usable(path)) {
+                                        style.bg(cx.theme().drop_target)
+                                    } else {
+                                        style
+                                    }
                                 })
                                 .on_drop(cx.listener(
                                     |this, paths: &ExternalPaths, _, cx| {
@@ -798,7 +861,7 @@ impl Render for View {
                                     .p(px(PADDING))
                                     .gap_8()
                                     .child(self.hero(cx))
-                                    .when(ready, |page| {
+                                    .when(ready && self.now.known, |page| {
                                         let rules = if wide {
                                             h_flex().items_start()
                                         } else {
@@ -823,6 +886,11 @@ impl Render for View {
                     .vertical_scrollbar(&self.scroll),
             )
     }
+}
+
+/// True for what the window takes when it is dropped.
+fn usable(path: &Path) -> bool {
+    playlist::is_video(path) || (path.extension().is_none() && path.is_dir())
 }
 
 fn file_name(path: &Path) -> SharedString {

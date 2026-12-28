@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use sundown_shared::client::{self, Reply};
 use sundown_shared::config::{self, Config};
-use sundown_shared::playlist;
-use sundown_shared::protocol::Status;
+use sundown_shared::protocol::{COPY_TOGGLE_APP, ID_AUTOSTART, ID_SAVER, Status};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Link {
@@ -27,18 +26,27 @@ pub struct Snapshot {
     /// The playlist folder, or the folder of the current video.
     pub folder: Option<PathBuf>,
     pub videos: Vec<PathBuf>,
-    /// Why the settings file or the folder cannot be read.
+    /// False while no read of the settings file has worked: `config` then holds
+    /// defaults that are not the settings of the user.
+    pub known: bool,
+    /// Why the settings file cannot be read.
     pub problem: Option<String>,
+    /// Why the folder cannot be read.
+    pub folder_problem: Option<String>,
 }
 
 impl Snapshot {
     /// Everything but the videos, because a folder on a sleeping or lost drive
     /// can take seconds. `last` stands in for a settings file that is in use.
-    pub fn without_videos(last: Config) -> Self {
+    pub fn without_videos(last: Option<Config>) -> Self {
+        let mut known = true;
         let (config, problem) = match Config::load() {
             Ok(config) => (config, None),
             Err(error) => (
-                last,
+                last.unwrap_or_else(|| {
+                    known = false;
+                    Config::default()
+                }),
                 Some(format!("Cannot read the settings of Sundown: {error}")),
             ),
         };
@@ -64,20 +72,18 @@ impl Snapshot {
             status,
             config,
             folder,
+            known,
             problem,
+            folder_problem: None,
         }
     }
 
-    pub fn read(last: Config) -> Self {
-        let mut now = Self::without_videos(last);
-        match now.folder.as_deref().map(playlist::videos) {
-            Some(Ok(videos)) => now.videos = videos,
-            Some(Err(error)) if now.problem.is_none() => {
-                now.problem = Some(format!("Cannot read the folder: {error}"));
-            }
-            _ => {}
-        }
-        now
+    /// Takes the result of a read of `folder`.
+    pub fn set_videos(&mut self, read: std::io::Result<Vec<PathBuf>>) {
+        (self.videos, self.folder_problem) = match read {
+            Ok(videos) => (videos, None),
+            Err(error) => (Vec::new(), Some(format!("Cannot read the folder: {error}"))),
+        };
     }
 }
 
@@ -94,6 +100,14 @@ pub enum Command {
 impl Command {
     pub fn path(kind: usize, path: &Path) -> Self {
         Self::Text(kind, path.as_os_str().to_owned())
+    }
+
+    /// True when the same command again would undo the first one.
+    pub fn switches(&self) -> bool {
+        matches!(
+            self,
+            Self::Id(ID_SAVER | ID_AUTOSTART) | Self::Text(COPY_TOGGLE_APP, _)
+        )
     }
 
     /// Returns after Sundown has handled the command.

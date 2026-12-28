@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const EXTENSIONS: [&str; 6] = ["mp4", "mkv", "mov", "webm", "wmv", "m4v"];
 
-fn is_video(path: &Path) -> bool {
+pub fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(extension)))
@@ -56,8 +56,10 @@ fn natural(name: &str) -> Vec<Part> {
 }
 
 /// Windows ignores case in paths, so `D:\A.mp4` and `d:\a.MP4` are one file.
+/// `Path` ignores a separator at the end.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    a == b || lower(a) == lower(b)
 }
 
 pub fn contains(videos: &[PathBuf], video: &Path) -> bool {
@@ -104,12 +106,25 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_the_same_with_a_separator_at_the_end() {
+        assert!(same_path(Path::new(r"D:\Videos"), Path::new(r"d:\videos\")));
+        assert!(!same_path(
+            Path::new(r"D:\Videos"),
+            Path::new(r"D:\Videos\a")
+        ));
+    }
+
+    #[test]
     fn numbers_sort_by_value() {
-        let mut names = ["clip 10", "clip 2", "clip", "clip 02b", "a", "10", "9", "2 b"];
+        let mut names = [
+            "clip 10", "clip 2", "clip", "clip 02b", "a", "10", "9", "2 b",
+        ];
         names.sort_by_key(|name| natural(name));
         assert_eq!(
             names,
-            ["2 b", "9", "10", "a", "clip", "clip 2", "clip 02b", "clip 10"]
+            [
+                "2 b", "9", "10", "a", "clip", "clip 2", "clip 02b", "clip 10"
+            ]
         );
     }
 
