@@ -5,7 +5,7 @@ Decided on 2026-12-28 for 0.5.0. The settings window of 0.3.0 to 0.4.1 used GPUI
 | | GPUI (0.4.1) | WebView2 | Native (0.5.0) |
 | --- | --- | --- | --- |
 | Memory while open, private | 74 MB | 162 MB with its Edge processes | 23 to 29 MB |
-| Program file | 12.3 MB | not compared | 0.54 MB |
+| Program file | 12.3 MB | not compared | 0.56 MB |
 | Packages in `Cargo.lock` | 838 | not compared | 42 |
 | First release build | 12 min 16 s | not compared | 48 s |
 | Rust version | exactly 1.100.1 | any from 1.88 | any from 1.88 |

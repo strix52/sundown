@@ -2,12 +2,11 @@
 //! the window with a message.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sundown_shared::config::Config;
 use sundown_shared::{dialog, playlist};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
@@ -36,8 +35,8 @@ pub enum Event {
     Read(Reading),
     /// The videos of a folder. They come later, because a lost drive is slow.
     Listed(PathBuf, std::io::Result<Vec<PathBuf>>),
-    /// A command ended. The reading is from after that.
-    Ran(Command, Result<(), String>, Reading),
+    /// A command ended. The number counts the commands.
+    Ran(Command, Result<(), String>, u64),
     Picked(Pick, Result<Option<PathBuf>, String>),
     Picture {
         path: PathBuf,
@@ -46,10 +45,9 @@ pub enum Event {
     },
 }
 
-/// Two threads read at the same time, so an old reading can arrive after a new
-/// one. The number tells which one started later.
 pub struct Reading {
-    pub number: u64,
+    /// How many commands had ended when the read began.
+    pub ran: u64,
     pub now: Box<Snapshot>,
 }
 
@@ -57,13 +55,46 @@ pub struct Reading {
 pub struct Workers {
     out: Arc<Reports>,
     pictures: Sender<(PathBuf, bool)>,
-    commands: Sender<(Command, Option<Config>)>,
+    commands: Sender<Command>,
 }
 
 struct Reports {
     events: Sender<Event>,
     window: AtomicIsize,
-    readings: AtomicU64,
+    /// How many commands have ended.
+    ran: AtomicU64,
+    scans: Mutex<Scans>,
+}
+
+/// The reads of folders. Each has a thread, so that a lost drive holds up
+/// nothing else.
+#[derive(Default)]
+struct Scans {
+    /// The number of the newest read.
+    number: u64,
+    /// The folder that it reads now.
+    folder: Option<PathBuf>,
+}
+
+impl Scans {
+    /// The number for a new read. `None` while the same folder is being read.
+    fn start(&mut self, folder: &Path) -> Option<u64> {
+        if self.folder.as_deref() == Some(folder) {
+            return None;
+        }
+        self.number += 1;
+        self.folder = Some(folder.to_owned());
+        Some(self.number)
+    }
+
+    /// False for a read that a newer one has replaced.
+    fn end(&mut self, number: u64) -> bool {
+        let newest = number == self.number;
+        if newest {
+            self.folder = None;
+        }
+        newest
+    }
 }
 
 impl Workers {
@@ -71,27 +102,36 @@ impl Workers {
     pub fn start() -> (Self, Receiver<Event>) {
         let (events, receiver) = channel();
         let (pictures, wanted) = channel::<(PathBuf, bool)>();
-        let (commands, queued) = channel::<(Command, Option<Config>)>();
+        let (commands, queued) = channel::<Command>();
+        let (refresh, refreshes) = channel::<()>();
         let this = Self {
             out: Arc::new(Reports {
                 events,
                 window: 0.into(),
-                readings: 0.into(),
+                ran: 0.into(),
+                scans: Mutex::default(),
             }),
             pictures,
             commands,
         };
-        let refresh = this.out.clone();
+        let reader = this.out.clone();
         std::thread::spawn(move || {
             let mut last = None;
             loop {
-                let reading = refresh.read(last);
-                last = reading.now.known.then(|| reading.now.config.clone());
-                let folder = reading.now.folder.clone();
-                if !refresh.send(Event::Read(reading)) || folder.is_some_and(|f| !refresh.list(f)) {
+                let ran = reader.ran.load(Ordering::Acquire);
+                let now = Box::new(Snapshot::without_videos(last));
+                last = now.known.then(|| now.config.clone());
+                let folder = now.folder.clone();
+                if !reader.send(Event::Read(Reading { ran, now })) {
                     break;
                 }
-                std::thread::sleep(REFRESH);
+                if let Some(folder) = folder {
+                    Reports::list(&reader, folder);
+                }
+                // A command asks for a read at once.
+                if refreshes.recv_timeout(REFRESH) == Err(RecvTimeoutError::Disconnected) {
+                    break;
+                }
             }
         });
         let loader = this.out.clone();
@@ -113,10 +153,10 @@ impl Workers {
         let runner = this.out.clone();
         std::thread::spawn(move || {
             // A later click must reach Sundown after an earlier one.
-            for (command, last) in queued {
+            for command in queued {
                 let result = command.clone().run();
-                let reading = runner.read(last);
-                if !runner.send(Event::Ran(command, result, reading)) {
+                let number = runner.ran.fetch_add(1, Ordering::AcqRel) + 1;
+                if !runner.send(Event::Ran(command, result, number)) || refresh.send(()).is_err() {
                     break;
                 }
             }
@@ -128,14 +168,8 @@ impl Workers {
         self.out.window.store(hwnd.0 as isize, Ordering::Release);
     }
 
-    /// Reads a new folder at once, also while a read of the old one still waits.
-    pub fn list(&self, folder: PathBuf) {
-        let out = self.out.clone();
-        std::thread::spawn(move || out.list(folder));
-    }
-
-    pub fn run(&self, command: Command, last: Option<Config>) {
-        let _ = self.commands.send((command, last));
+    pub fn run(&self, command: Command) {
+        let _ = self.commands.send(command);
     }
 
     pub fn load_picture(&self, path: &Path, large: bool) {
@@ -178,14 +212,38 @@ impl Reports {
         true
     }
 
-    fn list(&self, folder: PathBuf) -> bool {
-        let videos = playlist::videos(&folder);
-        self.send(Event::Listed(folder, videos))
+    fn list(this: &Arc<Self>, folder: PathBuf) {
+        let Some(number) = this.scans.lock().unwrap().start(&folder) else {
+            return;
+        };
+        let this = this.clone();
+        std::thread::spawn(move || {
+            let videos = playlist::videos(&folder);
+            // Locked until it is sent, so that a newer list comes later.
+            let mut scans = this.scans.lock().unwrap();
+            if scans.end(number) {
+                this.send(Event::Listed(folder, videos));
+            }
+        });
     }
+}
 
-    fn read(&self, last: Option<Config>) -> Reading {
-        let number = self.readings.fetch_add(1, Ordering::Relaxed) + 1;
-        let now = Box::new(Snapshot::without_videos(last));
-        Reading { number, now }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_read_of_a_folder_does_not_replace_a_newer_one() {
+        let (a, b) = (Path::new("a"), Path::new("b"));
+        let mut scans = Scans::default();
+        let first = scans.start(a).unwrap();
+        assert_eq!(scans.start(a), None);
+        let second = scans.start(b).unwrap();
+        let third = scans.start(a).unwrap();
+        assert!(!scans.end(first));
+        assert_eq!(scans.start(a), None);
+        assert!(scans.end(third));
+        assert!(!scans.end(second));
+        assert!(scans.start(a).is_some());
     }
 }

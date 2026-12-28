@@ -35,7 +35,7 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
-    /// Stays the same as long as the control is there.
+    /// Stays with the same control, and never moves to another one.
     pub number: i32,
     pub role: Role,
     pub name: String,

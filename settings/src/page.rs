@@ -1,10 +1,12 @@
 //! What the window shows and where. It turns a `Snapshot` into rectangles, texts
 //! and controls. `paint` draws them, `app` runs them, `uia` describes them.
 
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use sundown_shared::playlist;
-use sundown_shared::protocol::{COPY_TOGGLE_APP, ID_INTERVALS, INTERVALS, State};
+use sundown_shared::protocol::{ID_INTERVALS, INTERVALS, State};
 
 use crate::geometry::{Rect, columns, menu, wrap};
 use crate::link::{Command, Link, Snapshot};
@@ -106,25 +108,76 @@ pub enum Id {
 }
 
 impl Id {
-    /// For UI Automation, which names controls with numbers.
-    pub fn number(self) -> i32 {
+    /// The same video or program in a newer reading, where it can have another
+    /// place. `None` when it is gone.
+    pub fn follow(self, old: &Snapshot, new: &Snapshot) -> Option<Self> {
+        fn place<T: PartialEq>(at: usize, old: &[T], new: &[T]) -> Option<usize> {
+            let item = old.get(at)?;
+            new.iter().position(|other| other == item)
+        }
         match self {
-            Self::ChooseVideo => 1,
-            Self::Pause => 2,
-            Self::Start => 3,
-            Self::More => 4,
-            Self::Interval => 5,
-            Self::Next => 6,
-            Self::Playlist => 7,
-            Self::ChooseFolder => 8,
-            Self::Saver => 9,
-            Self::AddApp => 10,
-            Self::Autostart => 11,
-            Self::Restore => 12,
-            Self::Still => 13,
-            Self::Menu(index) => 100 + index as i32,
-            Self::App(index) => 1_000 + index as i32,
-            Self::Clip(index) => 100_000 + index as i32,
+            Self::Clip(at) => place(at, &old.videos, &new.videos).map(Self::Clip),
+            Self::App(at) => {
+                place(at, &old.config.pause_apps, &new.config.pause_apps).map(Self::App)
+            }
+            _ => Some(self),
+        }
+    }
+}
+
+/// The names of the controls for UI Automation: numbers. A screen reader can
+/// hold one for a long time, so a number never moves to another control.
+#[derive(Default)]
+pub struct Numbers {
+    items: HashMap<OsString, i32>,
+    last: i32,
+    /// The number of the first entry of the open menu.
+    menu: i32,
+}
+
+impl Numbers {
+    /// Above the numbers of the buttons and the texts.
+    const FIRST: i32 = 2_000_000;
+
+    /// Gives numbers to new videos and programs.
+    pub fn add(&mut self, now: &Snapshot) {
+        let videos = now.videos.iter().map(|path| path.as_os_str());
+        let apps = now.config.pause_apps.iter().map(OsStr::new);
+        for item in videos.chain(apps) {
+            if !self.items.contains_key(item) {
+                self.last += 1;
+                self.items.insert(item.to_owned(), Self::FIRST + self.last);
+            }
+        }
+    }
+
+    pub fn open_menu(&mut self, entries: usize) {
+        self.menu = Self::FIRST + self.last + 1;
+        self.last += entries as i32;
+    }
+
+    pub fn of(&self, id: Id, now: &Snapshot) -> i32 {
+        let item = |item: Option<&OsStr>| {
+            let number = item.and_then(|item| self.items.get(item));
+            number.copied().unwrap_or(0)
+        };
+        match id {
+            Id::ChooseVideo => 1,
+            Id::Pause => 2,
+            Id::Start => 3,
+            Id::More => 4,
+            Id::Interval => 5,
+            Id::Next => 6,
+            Id::Playlist => 7,
+            Id::ChooseFolder => 8,
+            Id::Saver => 9,
+            Id::AddApp => 10,
+            Id::Autostart => 11,
+            Id::Restore => 12,
+            Id::Still => 13,
+            Id::Menu(index) => self.menu + index as i32,
+            Id::App(index) => item(now.config.pause_apps.get(index).map(OsStr::new)),
+            Id::Clip(index) => item(now.videos.get(index).map(|path| path.as_os_str())),
         }
     }
 }
@@ -635,6 +688,7 @@ impl Builder<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Todo {
     Run(Command),
+    AddProgram(String),
     ChooseProgram,
 }
 
@@ -676,7 +730,7 @@ impl Menu {
         let recent = recent.map(|name| Entry {
             text: format!("{name} (last used)"),
             checked: None,
-            todo: Todo::Run(Command::Text(COPY_TOGGLE_APP, name.into())),
+            todo: Todo::AddProgram(name.clone()),
         });
         let choose = Entry {
             text: "Choose a program…".into(),
@@ -846,6 +900,41 @@ mod tests {
         let small = page(&snapshot(24), 720.);
         assert_eq!(clips(&small), 24);
         assert!(small.control(Id::More).is_none());
+    }
+
+    #[test]
+    fn names_stay_with_their_video_or_program() {
+        let old = snapshot(5);
+        let mut new = old.clone();
+        new.videos.remove(1);
+        new.config.pause_apps.remove(0);
+        assert_eq!(Id::Clip(0).follow(&old, &new), Some(Id::Clip(0)));
+        assert_eq!(Id::Clip(1).follow(&old, &new), None);
+        assert_eq!(Id::Clip(4).follow(&old, &new), Some(Id::Clip(3)));
+        assert_eq!(Id::App(0).follow(&old, &new), None);
+        assert_eq!(Id::App(1).follow(&old, &new), Some(Id::App(0)));
+        assert_eq!(Id::Next.follow(&old, &new), Some(Id::Next));
+
+        let mut numbers = Numbers::default();
+        numbers.add(&old);
+        let before = numbers.of(Id::Clip(4), &old);
+        let gone = numbers.of(Id::Clip(1), &old);
+        numbers.open_menu(3);
+        let menu = numbers.of(Id::Menu(0), &old);
+        new.videos.push("new.mp4".into());
+        numbers.add(&new);
+        numbers.open_menu(2);
+        assert_eq!(numbers.of(Id::Clip(3), &new), before);
+        assert_ne!(numbers.of(Id::Menu(0), &new), menu);
+        let page = page(&new, 720.);
+        let ids = page.controls.iter().map(|control| control.id);
+        let all: Vec<_> = ids
+            .chain([Id::Menu(0), Id::Menu(1)])
+            .map(|id| numbers.of(id, &new))
+            .collect();
+        assert!(!all.contains(&gone) && !all.contains(&menu));
+        let different: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(different.len(), all.len());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! do with it.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -28,6 +29,9 @@ use crate::work::{Event, Pick, Reading, WM_EVENTS, Workers};
 /// The timer that shows a tooltip.
 const TIP: usize = 1;
 const TIP_MS: u32 = 500;
+/// The timer that paints again after a failure.
+const REPAINT: usize = 2;
+const REPAINT_MS: u32 = 250;
 /// How far one step of the wheel or an arrow key scrolls.
 const WHEEL_LINE: f32 = 32.;
 const KEY_LINE: f32 = 48.;
@@ -60,15 +64,14 @@ pub struct App {
     size: (u32, u32),
 
     now: Snapshot,
-    /// The number of the reading in `now`.
-    number: u64,
     error: Option<String>,
     /// True while a system file dialog is open.
     picking: bool,
     /// How many videos of the folder to show.
     limit: usize,
-    /// Commands without a result yet.
-    running: Vec<Command>,
+    /// Commands whose effect does not show yet. Those that ended have a number.
+    running: Vec<(Command, Option<u64>)>,
+    numbers: Numbers,
 
     page: Page,
     /// The height of the error above the page.
@@ -108,11 +111,11 @@ impl App {
             scale,
             size: (0, 0),
             now: Snapshot::default(),
-            number: 0,
             error: None,
             picking: false,
             limit: CLIPS_FIRST,
             running: Vec::new(),
+            numbers: Numbers::default(),
             page: Page::default(),
             top: 0.,
             scroll: Scroll::default(),
@@ -183,8 +186,14 @@ impl App {
             WM_KILLFOCUS => {
                 self.close_menu();
                 self.hide_tip();
+                self.redraw();
             }
+            WM_SETFOCUS => self.redraw(),
             WM_TIMER if wparam.0 == TIP => self.show_tip(),
+            WM_TIMER if wparam.0 == REPAINT => {
+                let _ = unsafe { KillTimer(Some(self.hwnd), REPAINT) };
+                self.redraw();
+            }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
                 self.restyle();
                 return None;
@@ -196,6 +205,7 @@ impl App {
             }
             uia::WM_FOCUS_CONTROL => {
                 if let Some(id) = self.numbered(wparam.0 as i32) {
+                    let _ = unsafe { SetFocus(Some(self.hwnd)) };
                     self.focus_on(id);
                 }
             }
@@ -286,7 +296,7 @@ impl App {
                 self.hero = self.hero.take().filter(|(_, hero)| hero.image.is_none());
                 self.load_pictures();
             }
-            Err(_) => return,
+            Err(_) => return self.repaint_later(),
         }
         let problem = self.problem();
         let video = self.now.status.video.as_deref();
@@ -326,12 +336,17 @@ impl App {
         let drawn = self.painter.draw(&scene);
         if drawn.is_err() {
             // The target is lost. The next frame makes a new one.
-            self.redraw();
+            self.repaint_later();
         }
         if uia::wanted() {
             let _ =
                 unsafe { PostMessageW(Some(self.hwnd), uia::WM_DESCRIBE, WPARAM(0), LPARAM(0)) };
         }
+    }
+
+    /// Not at once: a failure that stays would keep the processor busy.
+    fn repaint_later(&self) {
+        unsafe { SetTimer(Some(self.hwnd), REPAINT, REPAINT_MS, None) };
     }
 
     // --- News from the other threads ---
@@ -341,15 +356,15 @@ impl App {
             match event {
                 Event::Read(reading) => self.show(reading),
                 Event::Listed(folder, videos) => self.listed(&folder, videos),
-                Event::Ran(command, result, reading) => {
-                    if let Some(at) = self.running.iter().position(|other| *other == command) {
-                        self.running.remove(at);
+                Event::Ran(command, result, number) => {
+                    let mut running = self.running.iter_mut();
+                    if let Some(ended) = running.find(|other| **other == (command.clone(), None)) {
+                        ended.1 = Some(number);
                     }
                     if let Err(error) = result {
                         self.error = Some(error);
                         self.layout();
                     }
-                    self.show(reading);
                 }
                 Event::Picked(pick, picked) => {
                     self.picking = false;
@@ -366,24 +381,20 @@ impl App {
     }
 
     fn show(&mut self, reading: Reading) {
-        if reading.number > self.number {
-            self.number = reading.number;
-            let mut now = *reading.now;
-            if self.now.folder == now.folder {
-                now.videos = self.now.videos.clone();
-                now.folder_problem = self.now.folder_problem.clone();
-            } else {
-                self.limit = CLIPS_FIRST;
-                if let Some(folder) = &now.folder {
-                    self.workers.list(folder.clone());
-                }
-            }
-            if self.now.link != Link::Ready && now.link == Link::Ready {
-                // For example a start that took longer than the wait for it.
-                self.error = None;
-            }
-            self.replace(now);
+        self.running
+            .retain(|(_, ended)| ended.is_none_or(|number| number > reading.ran));
+        let mut now = *reading.now;
+        if self.now.folder == now.folder {
+            now.videos = self.now.videos.clone();
+            now.folder_problem = self.now.folder_problem.clone();
+        } else {
+            self.limit = CLIPS_FIRST;
         }
+        if self.now.link != Link::Ready && now.link == Link::Ready {
+            // For example a start that took longer than the wait for it.
+            self.error = None;
+        }
+        self.replace(now);
         self.load_pictures();
     }
 
@@ -400,15 +411,14 @@ impl App {
         if self.now == now {
             return;
         }
-        // The same number can stand for another video or program now.
-        let moved = match self.pressed {
-            Some(Id::Clip(_)) => self.now.videos != now.videos,
-            Some(Id::App(_)) => self.now.config.pause_apps != now.config.pause_apps,
-            _ => false,
-        };
-        if moved {
-            self.pressed = None;
-        }
+        let follow = |id: Id| id.follow(&self.now, &now);
+        self.pressed = self.pressed.and_then(follow);
+        self.focus = self.focus.and_then(|id| match id {
+            // After the user removed a program, stay in that part of the page.
+            Id::App(_) => follow(id).or(Some(Id::AddApp)),
+            _ => follow(id),
+        });
+        self.numbers.add(&now);
         self.now = now;
         self.layout();
     }
@@ -485,19 +495,27 @@ impl App {
     fn run(&mut self, command: Command) {
         // A second click on a switch that has not moved yet would undo the first.
         let again = if command.switches() {
-            self.running.contains(&command)
+            self.running.iter().any(|(other, _)| *other == command)
         } else {
-            command != Command::Id(ID_NEXT) && self.running.last() == Some(&command)
+            let last = self.running.last();
+            command != Command::Id(ID_NEXT) && last.is_some_and(|(last, _)| *last == command)
         };
         if again {
             return;
         }
-        self.running.push(command.clone());
+        self.running.push((command.clone(), None));
         if self.error.take().is_some() {
             self.layout();
         }
-        let last = self.now.known.then(|| self.now.config.clone());
-        self.workers.run(command, last);
+        self.workers.run(command);
+    }
+
+    fn add_program(&mut self, name: &OsStr) {
+        let listed = name.to_string_lossy().to_lowercase();
+        // The command is a toggle: do not remove a listed program.
+        if !self.now.config.pause_apps.contains(&listed) {
+            self.run(Command::Text(COPY_TOGGLE_APP, name.to_owned()));
+        }
     }
 
     fn pick(&mut self, pick: Pick) {
@@ -517,15 +535,10 @@ impl App {
             Pick::Video => Command::path(COPY_VIDEO, path),
             Pick::Folder => Command::path(COPY_PLAYLIST, path),
             Pick::Program => {
-                let Some(name) = path.file_name() else {
-                    return;
-                };
-                let listed = name.to_string_lossy().to_lowercase();
-                // The command is a toggle: do not remove a listed program.
-                if self.now.config.pause_apps.contains(&listed) {
-                    return;
+                if let Some(name) = path.file_name() {
+                    self.add_program(name);
                 }
-                Command::Text(COPY_TOGGLE_APP, name.to_owned())
+                return;
             }
         };
         self.run(command);
@@ -596,6 +609,7 @@ impl App {
             let checked = |entry: &Entry| entry.checked == Some(true);
             menu.at = Some(menu.entries.iter().position(checked).unwrap_or(0));
         }
+        self.numbers.open_menu(menu.entries.len());
         self.menu = Some(menu);
         self.rehover();
         self.redraw();
@@ -614,6 +628,7 @@ impl App {
         self.close_menu();
         match todo {
             Some(Todo::Run(command)) => self.run(command),
+            Some(Todo::AddProgram(name)) => self.add_program(name.as_ref()),
             Some(Todo::ChooseProgram) => self.pick(Pick::Program),
             None => {}
         }
@@ -885,7 +900,7 @@ impl App {
         let controls = self.page.controls.iter().map(|control| control.id);
         controls
             .chain((0..entries).map(Id::Menu))
-            .find(|id| id.number() == number)
+            .find(|id| self.numbers.of(*id, &self.now) == number)
     }
 
     /// Gives UI Automation a new copy of the page.
@@ -936,7 +951,7 @@ impl App {
             };
             let rect = control.rect;
             let node = node(
-                control.id.number(),
+                self.numbers.of(control.id, &self.now),
                 role,
                 &control.name,
                 rect,
@@ -952,7 +967,7 @@ impl App {
             focus = menu.at.map(Id::Menu).or(focus);
             for (index, entry) in menu.entries.iter().enumerate() {
                 nodes.push(uia::Node {
-                    number: Id::Menu(index).number(),
+                    number: self.numbers.of(Id::Menu(index), &self.now),
                     role: uia::Role::MenuItem,
                     name: entry.text.clone(),
                     rect: pixels(menu.entry(index)),
@@ -961,9 +976,11 @@ impl App {
                 });
             }
         }
+        // Without the keyboard, the window has no focus to report.
+        let focus = focus.filter(|_| unsafe { GetFocus() } == self.hwnd);
         uia::Tree {
             nodes,
-            focus: focus.map(Id::number),
+            focus: focus.map(|id| self.numbers.of(id, &self.now)),
             error: self.problem(),
             size: (self.size.0 as f32, self.size.1 as f32),
         }

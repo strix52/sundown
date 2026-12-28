@@ -146,7 +146,7 @@ The log is `%APPDATA%\Sundown\wallpaper.log`. Each start makes a new one and kee
 
 ### 0.5.0, 2026-12-28
 
-Same PC and display. `cargo fmt --check` and clippy are clean in all three crates. The unit tests pass: 22 in `app`, 13 in `shared` and 21 in `settings`. A script operated the release build of the native settings window through UI Automation and the mouse, with the release build of `sundown.exe` and its own `APPDATA`.
+Same PC and display. `cargo fmt --check` and clippy are clean in all three crates. The unit tests pass: 22 in `app`, 13 in `shared` and 23 in `settings`. A script operated the release build of the native settings window through UI Automation and the mouse, with the release build of `sundown.exe` and its own `APPDATA`.
 
 | Check | Result |
 | --- | --- |
@@ -157,7 +157,8 @@ Same PC and display. `cargo fmt --check` and clippy are clean in all three crate
 | Change the Windows theme while the window is open | The window changed to light and back to dark. |
 | Drag from Explorer | A video and a folder were taken. A text file was refused. |
 | `config.ini` locked or broken | An error line. A window that opened during the lock hid the settings, and showed them once the lock was gone. |
-| Memory | 27 MB private with small folders. |
+| UI Automation | Focus on request worked. No focus was reported while another window was in front. A held tile stayed the same video after a file was added before it. |
+| Memory | 26 MB private with small folders. |
 
 Not tested: a real sign-in, a screen reader, a high contrast theme, more than one display.
 
