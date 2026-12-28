@@ -1,4 +1,4 @@
-//! The shell's Open dialog. The settings window compiles this file too.
+//! The shell's Open dialog.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -47,8 +47,7 @@ pub fn choose_video(owner: HWND, current: Option<&Path>) -> Result<Option<PathBu
     }
 }
 
-/// Returns `None` when the user cancels. Only the settings window uses this.
-#[allow(dead_code)]
+/// Returns `None` when the user cancels.
 pub fn choose_program(owner: HWND) -> Result<Option<PathBuf>> {
     unsafe {
         let dialog: IFileOpenDialog =

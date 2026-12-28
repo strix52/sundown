@@ -19,10 +19,13 @@ use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackSession, MediaPlayer, MediaPlayerFailedEventArgs};
-use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, E_UNEXPECTED, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice, IDCompositionDevice,
@@ -305,9 +308,14 @@ impl Decoder {
                         // start of the file is decoded first.
                         if let Some(media) = sender.as_ref()
                             && enabled.load(Ordering::Acquire)
-                            && let Err(error) = media.Play()
                         {
-                            log!("Frame server play after seek failed: {error}");
+                            if let Err(error) = media.Play() {
+                                log!("Frame server play after seek failed: {error}");
+                            }
+                            // A pause on the main thread can come in between.
+                            if !enabled.load(Ordering::Acquire) {
+                                let _ = media.Pause();
+                            }
                         }
                     }
                     Ok(())
@@ -460,9 +468,30 @@ struct FrameSink {
 // carry no apartment affinity when callers serialize access.
 unsafe impl Send for FrameSink {}
 
+fn create_device() -> Result<ID3D11Device> {
+    unsafe {
+        let mut device = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        let device = device.ok_or(E_POINTER)?;
+        let multithread: ID3D11Multithread = device.cast()?;
+        let _ = multithread.SetMultithreadProtected(true);
+        Ok(device)
+    }
+}
+
 impl FrameSink {
     fn new(hwnd: HWND, width: u32, height: u32, notify: usize) -> Result<Self> {
-        let d3d = crate::player::create_device()?;
+        let d3d = create_device()?;
         let dxgi: IDXGIDevice = d3d.cast()?;
         unsafe {
             let adapter: IDXGIAdapter = dxgi.GetAdapter()?;
@@ -492,6 +521,9 @@ impl FrameSink {
         self.generation = generation;
         self.check_size = true;
         self.reported_error = false;
+        // The app ignored a loss that an older decoder reported. If the device
+        // is still lost, this decoder reports it again.
+        self.broken = false;
     }
 
     fn present(&mut self, media: &MediaPlayer) {

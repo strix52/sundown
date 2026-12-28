@@ -21,6 +21,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::config;
+use crate::log::log;
 
 /// One video frame: tightly packed 24-bit BGR rows, top row first.
 pub struct Frame {
@@ -106,8 +107,7 @@ pub fn set(frame: &Frame) -> Result<Option<Original>> {
         .as_millis();
     let path = dir.join(format!("still-{stamp}.png"));
     let applied = save(frame, &path).and_then(|()| unsafe {
-        wallpaper.SetWallpaper(PCWSTR::null(), &HSTRING::from(path.as_path()))?;
-        wallpaper.SetPosition(DWPOS_FILL)
+        wallpaper.SetWallpaper(PCWSTR::null(), &HSTRING::from(path.as_path()))
     });
     if let Err(error) = applied {
         if current(&wallpaper).is_ok_and(|now| now != path) {
@@ -115,7 +115,8 @@ pub fn set(frame: &Frame) -> Result<Option<Original>> {
         }
         return Err(error);
     }
-    if is_still(&before) {
+    set_position(&wallpaper, DWPOS_FILL);
+    if is_still(&before) && before != path {
         let _ = std::fs::remove_file(before);
     }
     Ok(original)
@@ -135,12 +136,18 @@ pub fn restore(original: &Original) -> Result<bool> {
             format!("File not found: {}", original.path.display()),
         ));
     }
-    unsafe {
-        wallpaper.SetWallpaper(PCWSTR::null(), &HSTRING::from(original.path.as_path()))?;
-        wallpaper.SetPosition(DESKTOP_WALLPAPER_POSITION(original.position))?;
-    }
+    let path = HSTRING::from(original.path.as_path());
+    unsafe { wallpaper.SetWallpaper(PCWSTR::null(), &path) }?;
+    set_position(&wallpaper, DESKTOP_WALLPAPER_POSITION(original.position));
     let _ = std::fs::remove_file(still);
     Ok(true)
+}
+
+/// The picture has already changed, so a failure here must not hide that.
+fn set_position(wallpaper: &IDesktopWallpaper, position: DESKTOP_WALLPAPER_POSITION) {
+    if let Err(error) = unsafe { wallpaper.SetPosition(position) } {
+        log!("Wallpaper position not set: {error}");
+    }
 }
 
 fn save(frame: &Frame, path: &Path) -> Result<()> {

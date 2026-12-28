@@ -25,20 +25,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HSTRING, Result};
 
-use crate::config::{self, Config, Renderer};
+use crate::config::{self, Config};
 use crate::desktop::{self, Desktop, ForegroundApp};
 use crate::log::log;
+use crate::policy::{Backoff, Coverage, Now, Pauses, Step, next_step, reason};
 use crate::protocol::{SETTINGS_EXE, State, Status};
 use crate::tray::{Glyph, Tray};
-use crate::{frame_server, player, playlist, still};
+use crate::{frame_server::Player, playlist, still};
 
 pub const TIMER_POLL: usize = 1;
 pub const TIMER_RELEASE: usize = 2;
+pub const TIMER_MISSING: usize = 3;
 const POLL_MS: u32 = 250;
 const RELEASE_MS: u32 = 20_000;
-/// How many polls in a row must see the desktop before a released decoder
-/// opens again. A tiling manager uncovers it briefly between workspaces.
-const REOPEN_POLLS: u32 = 3;
+/// How often to look for a video that is not there, for example on a drive that
+/// connects late. The wait doubles up to the longest.
+const MISSING_MS: u32 = 10_000;
+const MISSING_LONGEST_MS: u32 = 5 * 60_000;
 /// At most one automatic reopen after a lost graphics device per interval.
 const DEVICE_REOPEN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -46,30 +49,14 @@ const DEVICE_REOPEN_INTERVAL: Duration = Duration::from_secs(60);
 /// declare it. Values: 0 off, 1 standard, 2 high savings.
 pub const GUID_ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
 
-/// Pause reasons. Playback runs only while none is set.
-pub mod reason {
-    pub const COVERED: u8 = 1 << 0;
-    pub const MANUAL: u8 = 1 << 1;
-    pub const LOCKED: u8 = 1 << 2;
-    pub const DISCONNECTED: u8 = 1 << 3;
-    pub const DISPLAY_OFF: u8 = 1 << 4;
-    /// Battery Saver (`GUID_POWER_SAVING_STATUS`).
-    pub const SAVER: u8 = 1 << 5;
-    /// Energy Saver (`GUID_ENERGY_SAVER_STATUS`). Kept apart from `SAVER` so
-    /// one notification cannot clear the other.
-    pub const ENERGY_SAVER: u8 = 1 << 6;
-    /// A program from `pause_apps` is in front.
-    pub const APP: u8 = 1 << 7;
-    /// Found by the poll timer, so these must not stop it.
-    pub const POLLED: u8 = COVERED | APP;
-    /// Both saver flags. They pause only when the user turns that on.
-    pub const SAVERS: u8 = SAVER | ENERGY_SAVER;
-}
-
 pub enum Event {
     Start,
     Tick,
     Release,
+    /// Looks again for a missing video.
+    Missing,
+    /// Another window came to the front.
+    Foreground,
     Reason(u8, bool),
     Video(PathBuf),
     NextVideo,
@@ -88,43 +75,25 @@ pub enum Event {
     DisplayChanged,
 }
 
-enum Player {
-    Engine(player::Player),
-    FrameServer(frame_server::Player),
-}
-
-impl Player {
-    fn set_paused(&self, paused: bool) -> Result<()> {
-        match self {
-            Self::Engine(player) => player.set_paused(paused),
-            Self::FrameServer(player) => player.set_paused(paused),
-        }
-    }
-
-    /// Where to start again. The Media Engine renderer always starts at 0.
-    fn position(&self) -> Option<TimeSpan> {
-        match self {
-            Self::Engine(_) => None,
-            Self::FrameServer(player) => player.position(),
-        }
-    }
-
-    /// Resumes playback. A released frame-server player gets a new decoder.
-    fn resume(&mut self, generation: usize) -> Result<()> {
-        match self {
-            Self::FrameServer(player) if player.is_released() => player.reopen(generation),
-            _ => self.set_paused(false),
-        }
-    }
-}
-
 /// Field order matters: the player detaches from the host window before the
 /// window is destroyed.
 struct Active {
     player: Player,
     desktop: Desktop,
-    /// True while paused, and while a frame-server player has no decoder.
+    /// True while paused, and while the player has no decoder.
     paused: bool,
+}
+
+impl Active {
+    fn now(&self) -> Now {
+        if self.player.is_released() {
+            Now::Released
+        } else if self.paused {
+            Now::Paused
+        } else {
+            Now::Playing
+        }
+    }
 }
 
 /// Process memory for the log: working set and private bytes, in MB.
@@ -160,11 +129,14 @@ impl std::fmt::Display for Memory {
 pub struct App {
     hwnd: HWND,
     config: Config,
-    renderer: Renderer,
-    reasons: u8,
-    /// Saver state, tracked even while saver pausing is off.
-    savers: u8,
+    /// The config file could not be read. It is set aside before a save.
+    unread: bool,
+    /// The video in the config file.
+    saved_video: Option<PathBuf>,
+    pauses: Pauses,
     failed: bool,
+    /// The wait before the next look for a missing video, while `failed`.
+    missing_ms: Option<u32>,
     /// False until `Event::Start`: queued startup events only update state.
     started: bool,
     /// The chosen video is saved to the config only after it opens.
@@ -183,18 +155,19 @@ pub struct App {
     generation: usize,
     polling: bool,
     release_armed: bool,
-    attach_error_logged: bool,
+    /// Spaces out attempts to get a window on the desktop.
+    attach: Backoff,
     status: String,
     /// The last status given to the settings window.
     published: String,
-    uncovered_polls: u32,
+    coverage: Coverage,
     power: Vec<HPOWERNOTIFY>,
     session: bool,
     tray: Tray,
 }
 
 impl App {
-    pub fn new(hwnd: HWND, config: Config, renderer: Renderer) -> Result<Self> {
+    pub fn new(hwnd: HWND, config: Config, unread: bool) -> Result<Self> {
         let tray = Tray::new(hwnd)?;
         if !tray.add() {
             log!("Tray icon not added yet; waiting for TaskbarCreated");
@@ -216,29 +189,32 @@ impl App {
             .inspect_err(|error| log!("Session notifications unavailable: {error}"))
             .is_ok();
 
-        let mut reasons = 0;
-        if config.paused {
-            reasons |= reason::MANUAL;
-        }
-        let mut savers = 0;
+        let mut pauses = Pauses::new(config.pause_on_energy_saver);
+        pauses.set(reason::MANUAL, config.paused);
         let mut status = SYSTEM_POWER_STATUS::default();
         if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1 {
-            savers |= reason::SAVER;
-        }
-        if config.pause_on_energy_saver {
-            reasons |= savers;
+            pauses.set(reason::SAVER, true);
         }
         log!(
-            "Started: renderer {renderer:?}, video {:?}",
+            "Started: version {}, video {:?}",
+            env!("CARGO_PKG_VERSION"),
             config.video.as_deref().map(Path::display)
         );
+        if unread {
+            tray.balloon(
+                "Sundown",
+                "Sundown cannot read its settings and uses the defaults. The next change keeps \
+                 the old file as config.ini.bad.",
+            );
+        }
         Ok(Self {
             hwnd,
+            saved_video: config.video.clone(),
             config,
-            renderer,
-            reasons,
-            savers,
+            unread,
+            pauses,
             failed: false,
+            missing_ms: None,
             started: false,
             unsaved_video: false,
             device_reopened: None,
@@ -251,10 +227,10 @@ impl App {
             generation: 0,
             polling: false,
             release_armed: false,
-            attach_error_logged: false,
+            attach: Backoff::default(),
             status: String::new(),
             published: String::new(),
-            uncovered_polls: 0,
+            coverage: Coverage::default(),
             power,
             session,
             tray,
@@ -266,7 +242,7 @@ impl App {
     }
 
     pub fn manually_paused(&self) -> bool {
-        self.reasons & reason::MANUAL != 0
+        self.pauses.has(reason::MANUAL)
     }
 
     /// True when the tray click should open the file chooser instead.
@@ -293,10 +269,9 @@ impl App {
 
     /// True while a decoder can give the current frame.
     pub fn can_capture(&self) -> bool {
-        matches!(
-            &self.active,
-            Some(Active { player: Player::FrameServer(player), .. }) if !player.is_released()
-        )
+        self.active
+            .as_ref()
+            .is_some_and(|active| !active.player.is_released())
     }
 
     pub fn has_original_wallpaper(&self) -> bool {
@@ -307,19 +282,29 @@ impl App {
         self.config.video.as_deref()
     }
 
-    pub fn handle(&mut self, event: Event) {
+    /// Returns false when a command could not do its work.
+    pub fn handle(&mut self, event: Event) -> bool {
+        let done = self.react(event);
+        if self.started {
+            self.apply();
+        }
+        done
+    }
+
+    fn react(&mut self, event: Event) -> bool {
         match event {
             Event::Start => self.started = true,
             Event::Tick => {
                 if self.active.as_ref().is_some_and(|a| !a.desktop.is_alive()) {
                     self.detach();
+                    self.attach.failed(Instant::now());
                     log!("Desktop host changed; reattaching");
                 }
                 self.refresh_polled();
                 let minutes = u64::from(self.config.playlist_minutes);
                 if minutes != 0
                     && self.config.playlist.is_some()
-                    && self.reasons == 0
+                    && !self.pauses.any()
                     && self.video_since.elapsed() >= Duration::from_secs(minutes * 60)
                 {
                     self.playlist_failures = 0;
@@ -328,108 +313,43 @@ impl App {
             }
             Event::Release => {
                 self.disarm_release();
-                match self.active.as_mut() {
-                    Some(Active {
-                        player: Player::FrameServer(player),
-                        paused: true,
-                        ..
-                    }) if !player.is_released() => {
-                        // Keep the window and the last frame; free the decoder.
-                        let at = player.release().unwrap_or_default();
-                        self.generation = self.generation.wrapping_add(1);
-                        log!(
-                            "Released decoder at {:.2} s; last frame kept; {}",
-                            at.as_secs_f64(),
-                            Memory
-                        );
-                    }
-                    Some(Active {
-                        player: Player::Engine(_),
-                        paused: true,
-                        ..
-                    }) => {
-                        self.active = None;
-                        log!("Released renderer; {}", Memory);
-                    }
-                    _ => {}
+                if let Some(active) = self.active.as_mut()
+                    && active.now() == Now::Paused
+                {
+                    // Keep the window and the last frame; free the decoder.
+                    let at = active.player.release().unwrap_or_default();
+                    self.generation = self.generation.wrapping_add(1);
+                    log!(
+                        "Released decoder at {:.2} s; last frame kept; {}",
+                        at.as_secs_f64(),
+                        Memory
+                    );
                 }
             }
-            Event::Reason(flag, on) => {
-                let target = if flag & reason::SAVERS != 0 {
-                    &mut self.savers
-                } else {
-                    &mut self.reasons
-                };
-                if on {
-                    *target |= flag;
-                } else {
-                    *target &= !flag;
-                }
-            }
-            Event::Video(path) if !path.is_file() => {
-                // Keep the current video, playing or not, and the saved config.
-                log!("Video not found, ignored: {}", path.display());
-                self.tray
-                    .balloon("Sundown", &format!("Video not found: {}", path.display()));
-            }
-            Event::Video(path)
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gif")) =>
-            {
-                log!("GIF ignored: {}", path.display());
-                self.tray.balloon(
-                    "Sundown",
-                    "Sundown does not play GIF files. Convert it to MP4 first.",
-                );
-            }
-            Event::Video(path) => {
-                if self.config.playlist.as_deref() != path.parent() {
-                    self.config.playlist = None;
-                }
-                self.playlist_failures = 0;
-                self.unpause();
-                self.set_video(path);
-                // The video is saved when it opens, which can be much later
-                // while the desktop is covered. The rest is true now.
-                self.save();
-            }
+            Event::Missing => self.look_for_missing(),
+            Event::Foreground => self.refresh_app(),
+            Event::Reason(flag, on) => self.pauses.set(flag, on),
+            Event::Video(path) => return self.choose_video(path),
             Event::NextVideo => {
                 self.playlist_failures = 0;
-                if self.play_next() {
-                    self.unpause();
-                } else {
+                if !self.play_next() {
                     self.tray
                         .balloon("Sundown", "The playlist folder has no other video.");
+                    return false;
                 }
+                self.unpause();
+                return self.save();
             }
-            Event::Playlist(Some(folder)) => {
-                let videos = playlist::videos(&folder);
-                if videos.is_empty() {
-                    self.tray
-                        .balloon("Sundown", &format!("No videos in {}", folder.display()));
-                } else {
-                    log!("Playlist: {} videos in {}", videos.len(), folder.display());
-                    self.config.playlist = Some(folder);
-                    self.playlist_failures = 0;
-                    self.video_since = Instant::now();
-                    let playing = self.config.video.as_ref();
-                    if self.failed || !playing.is_some_and(|video| videos.contains(video)) {
-                        self.play_next();
-                    }
-                    self.unpause();
-                    self.save();
-                }
-            }
+            Event::Playlist(Some(folder)) => return self.choose_playlist(folder),
             Event::Playlist(None) => {
                 log!("Playlist off");
                 self.config.playlist = None;
-                self.save();
+                return self.save();
             }
             Event::PlaylistMinutes(minutes) => {
                 self.config.playlist_minutes = minutes;
                 self.video_since = Instant::now();
-                self.save();
+                return self.save();
             }
             Event::ToggleApp(name) => {
                 let apps = &mut self.config.pause_apps;
@@ -440,31 +360,20 @@ impl App {
                     log!("Pausing for {name}");
                     apps.push(name);
                 }
-                self.save();
+                return self.save();
             }
-            Event::UseStill => self.use_still(),
-            Event::RestoreWallpaper => self.restore_wallpaper(),
-            Event::TogglePause => {
-                self.reasons ^= reason::MANUAL;
-                self.config.paused = self.manually_paused();
-                self.save();
-            }
-            Event::SetPaused(paused) => {
-                if paused {
-                    self.reasons |= reason::MANUAL;
-                    self.config.paused = true;
-                } else {
-                    self.unpause();
-                }
-                self.save();
-            }
+            Event::UseStill => return self.use_still(),
+            Event::RestoreWallpaper => return self.restore_wallpaper(),
+            Event::TogglePause => return self.set_paused(!self.manually_paused()),
+            Event::SetPaused(paused) => return self.set_paused(paused),
             Event::ToggleSaverPause => {
                 self.config.pause_on_energy_saver ^= true;
+                self.pauses.savers_count = self.config.pause_on_energy_saver;
                 log!(
                     "Pause on Energy Saver: {}",
                     self.config.pause_on_energy_saver
                 );
-                self.save();
+                return self.save();
             }
             Event::MediaFailed(generation) => {
                 if generation == self.generation && self.active.is_some() {
@@ -490,29 +399,87 @@ impl App {
             }
             Event::TaskbarCreated => {
                 self.tray.add();
+                self.attach.reset();
                 if self.detach() {
                     log!("Explorer restarted; reattaching");
                 }
             }
             Event::DisplayChanged => {
+                self.attach.reset();
                 if self.detach() {
                     log!("Display changed; reattaching");
                 }
             }
         }
-        self.reasons &= !reason::SAVERS;
-        if self.config.pause_on_energy_saver {
-            self.reasons |= self.savers;
+        true
+    }
+
+    fn choose_video(&mut self, path: PathBuf) -> bool {
+        let refusal = if !path.is_file() {
+            format!("Video not found: {}", path.display())
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+        {
+            "Sundown does not play GIF files. Convert it to MP4 first.".to_owned()
+        } else {
+            let in_playlist = match (&self.config.playlist, path.parent()) {
+                (Some(folder), Some(parent)) => playlist::same_path(folder, parent),
+                _ => false,
+            };
+            if !in_playlist {
+                self.config.playlist = None;
+            }
+            self.playlist_failures = 0;
+            self.unpause();
+            self.set_video(path);
+            // The video is saved when it opens, which can be much later while
+            // the desktop is covered. The rest is true now.
+            return self.save();
+        };
+        // Keep the current video, playing or not, and the saved config.
+        log!("Ignored {}: {refusal}", path.display());
+        self.tray.balloon("Sundown", &refusal);
+        false
+    }
+
+    fn choose_playlist(&mut self, folder: PathBuf) -> bool {
+        let videos = match playlist::videos(&folder) {
+            Ok(videos) if !videos.is_empty() => videos,
+            result => {
+                let message = match result {
+                    Ok(_) => format!("No videos in {}", folder.display()),
+                    Err(error) => format!("Cannot read {}: {error}", folder.display()),
+                };
+                log!("{message}");
+                self.tray.balloon("Sundown", &message);
+                return false;
+            }
+        };
+        log!("Playlist: {} videos in {}", videos.len(), folder.display());
+        self.config.playlist = Some(folder);
+        self.playlist_failures = 0;
+        self.video_since = Instant::now();
+        let current = self.config.video.as_deref();
+        let listed = current.is_some_and(|video| playlist::contains(&videos, video));
+        if self.failed || !listed {
+            // The only video of the folder can be the one that failed: try again.
+            let next = playlist::next(&videos, current).unwrap_or(&videos[0]);
+            self.set_video(next.clone());
         }
-        if self.started {
-            self.apply();
-        }
+        self.unpause();
+        self.save()
+    }
+
+    fn set_paused(&mut self, paused: bool) -> bool {
+        self.pauses.set(reason::MANUAL, paused);
+        self.config.paused = paused;
+        self.save()
     }
 
     fn apply(&mut self) {
         // Coverage and app rules only matter while nothing else holds playback.
-        let eligible =
-            self.config.video.is_some() && !self.failed && self.reasons & !reason::POLLED == 0;
+        let eligible = self.config.video.is_some() && !self.failed && self.pauses.need_poll();
         if eligible != self.polling {
             self.polling = eligible;
             unsafe {
@@ -527,43 +494,31 @@ impl App {
             }
         }
         if !eligible {
-            self.reasons &= !reason::POLLED;
+            self.pauses.set(reason::POLLED, false);
         }
 
-        if eligible && self.reasons == 0 {
+        let now = self.active.as_ref().map_or(Now::Absent, Active::now);
+        let may_play = eligible && !self.pauses.any();
+        if may_play {
             self.disarm_release();
-            let reopen = match self.active.as_mut() {
-                None => true,
-                Some(active) if active.paused => {
-                    let released =
-                        matches!(&active.player, Player::FrameServer(p) if p.is_released());
-                    if released {
-                        log!("Reopening decoder; {}", Memory);
+        }
+        match (next_step(may_play, now), self.active.as_mut()) {
+            (Step::Open, _) => self.open(),
+            (Step::Reopen, Some(active)) => {
+                log!("Reopening decoder; {}", Memory);
+                match active.player.reopen(self.generation) {
+                    Ok(()) => {
+                        active.paused = false;
+                        self.opened();
                     }
-                    match active.player.resume(self.generation) {
-                        Ok(()) => {
-                            active.paused = false;
-                            if released {
-                                self.opened();
-                            }
-                            false
-                        }
-                        Err(error) => {
-                            log!("Resume failed: {error}");
-                            true
-                        }
-                    }
+                    Err(error) => self.open_again(&error),
                 }
-                Some(_) => false,
-            };
-            if reopen {
-                self.detach();
-                self.open();
             }
-        } else if let Some(active) = self.active.as_mut()
-            && !active.paused
-        {
-            match active.player.set_paused(true) {
+            (Step::Resume, Some(active)) => match active.player.set_paused(false) {
+                Ok(()) => active.paused = false,
+                Err(error) => self.open_again(&error),
+            },
+            (Step::Pause, Some(active)) => match active.player.set_paused(true) {
                 Ok(()) => {
                     active.paused = true;
                     if !self.release_armed {
@@ -575,9 +530,17 @@ impl App {
                     log!("Pause failed: {error}");
                     self.detach();
                 }
-            }
+            },
+            _ => {}
         }
         self.update_status();
+    }
+
+    /// Builds a new player after the old one could not continue.
+    fn open_again(&mut self, error: &windows::core::Error) {
+        log!("Resume failed: {error}");
+        self.detach();
+        self.open();
     }
 
     /// Drops the player and its window, and remembers the position for the next
@@ -593,29 +556,48 @@ impl App {
     /// Switches to `path`. `apply` opens it when playback is allowed.
     fn set_video(&mut self, path: PathBuf) {
         log!("Video set: {}", path.display());
-        match self.active.as_mut() {
+        if let Some(active) = self.active.as_mut() {
             // Keep the current frame until the new video presents one.
-            Some(Active {
-                player: Player::FrameServer(player),
-                paused,
-                ..
-            }) => {
-                player.replace(&path);
-                *paused = true;
-                self.generation = self.generation.wrapping_add(1);
-            }
-            _ => self.active = None,
+            active.player.replace(&path);
+            active.paused = true;
+            self.generation = self.generation.wrapping_add(1);
         }
         self.resume_at = None;
-        self.failed = false;
+        self.clear_failure();
         self.config.video = Some(path);
         self.unsaved_video = true;
         self.video_since = Instant::now();
     }
 
     fn unpause(&mut self) {
-        self.reasons &= !reason::MANUAL;
+        self.pauses.set(reason::MANUAL, false);
         self.config.paused = false;
+    }
+
+    fn clear_failure(&mut self) {
+        self.failed = false;
+        if self.missing_ms.take().is_some() {
+            let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_MISSING) };
+        }
+    }
+
+    /// Plays the video when it is there now. If not, looks again later.
+    fn look_for_missing(&mut self) {
+        let Some(wait) = self.missing_ms else {
+            return;
+        };
+        if self.config.video.as_deref().is_some_and(Path::is_file) {
+            log!("The missing video is back");
+            self.playlist_failures = 0;
+            self.clear_failure();
+        } else {
+            self.wait_for_missing((wait * 2).min(MISSING_LONGEST_MS));
+        }
+    }
+
+    fn wait_for_missing(&mut self, wait: u32) {
+        self.missing_ms = Some(wait);
+        unsafe { SetTimer(Some(self.hwnd), TIMER_MISSING, wait, None) };
     }
 
     /// Moves to the next playlist video. Returns false when there is none.
@@ -623,7 +605,10 @@ impl App {
         let Some(folder) = &self.config.playlist else {
             return false;
         };
-        let videos = playlist::videos(folder);
+        let videos = playlist::videos(folder).unwrap_or_else(|error| {
+            log!("Cannot read {}: {error}", folder.display());
+            Vec::new()
+        });
         let next = playlist::next(&videos, self.config.video.as_deref()).cloned();
         // With no other video, look again after a full interval.
         self.video_since = Instant::now();
@@ -642,7 +627,8 @@ impl App {
             .config
             .playlist
             .as_deref()
-            .is_some_and(|folder| self.playlist_failures < playlist::videos(folder).len());
+            .and_then(|folder| playlist::videos(folder).ok())
+            .is_some_and(|videos| self.playlist_failures < videos.len());
         if more {
             log!("Skipped: {message}");
         }
@@ -651,33 +637,31 @@ impl App {
         }
     }
 
-    fn use_still(&mut self) {
-        let Some(Active {
-            player: Player::FrameServer(player),
-            ..
-        }) = &self.active
-        else {
-            return;
+    fn use_still(&mut self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
         };
-        match player.capture().and_then(|frame| still::set(&frame)) {
+        match active.player.capture().and_then(|frame| still::set(&frame)) {
             Ok(original) => {
                 log!("Windows wallpaper set to the current frame");
                 if let Some(original) = original {
                     self.config.original_wallpaper = Some(original.path);
                     self.config.original_position = original.position;
-                    self.save();
+                    return self.save();
                 }
+                true
             }
             Err(error) => {
                 log!("Still wallpaper failed: {error}");
                 self.tray.balloon("Sundown", &error.message());
+                false
             }
         }
     }
 
-    fn restore_wallpaper(&mut self) {
+    fn restore_wallpaper(&mut self) -> bool {
         let Some(path) = self.config.original_wallpaper.clone() else {
-            return;
+            return false;
         };
         let original = still::Original {
             path,
@@ -686,12 +670,19 @@ impl App {
         match still::restore(&original) {
             Ok(restored) => {
                 log!("Windows wallpaper restored: {restored}");
+                if !restored {
+                    self.tray.balloon(
+                        "Sundown",
+                        "You changed the Windows wallpaper since then, so Sundown left it alone.",
+                    );
+                }
                 self.config.original_wallpaper = None;
-                self.save();
+                self.save()
             }
             Err(error) => {
                 log!("Wallpaper restore failed: {error}");
                 self.tray.balloon("Sundown", &error.message());
+                false
             }
         }
     }
@@ -702,17 +693,20 @@ impl App {
         };
         if !path.is_file() {
             self.playback_failed(&format!("Video not found: {}", path.display()));
+            if self.failed {
+                self.wait_for_missing(MISSING_MS);
+            }
+            return;
+        }
+        let now = Instant::now();
+        if !self.attach.ready(now) {
             return;
         }
         let desktop = match Desktop::attach() {
-            Ok(desktop) => {
-                self.attach_error_logged = false;
-                desktop
-            }
+            Ok(desktop) => desktop,
             Err(error) => {
-                // Retried on the next poll tick, for example while Explorer starts.
-                if !self.attach_error_logged {
-                    self.attach_error_logged = true;
+                // A later poll tick tries again, for example while Explorer starts.
+                if self.attach.failed(now) {
                     log!("Desktop attach failed: {error}");
                 }
                 return;
@@ -720,18 +714,9 @@ impl App {
         };
         self.generation = self.generation.wrapping_add(1);
         let (hwnd, width, height) = (desktop.hwnd, desktop.width, desktop.height);
-        let opened = match self.renderer {
-            Renderer::FrameServer => {
-                let start = self.resume_at;
-                let (notify, generation) = (self.hwnd, self.generation);
-                frame_server::Player::open(hwnd, width, height, &path, start, notify, generation)
-                    .map(Player::FrameServer)
-            }
-            Renderer::MediaEngine => {
-                player::Player::open(hwnd, width, height, &path, self.hwnd, self.generation)
-                    .map(Player::Engine)
-            }
-        };
+        let start = self.resume_at;
+        let (notify, generation) = (self.hwnd, self.generation);
+        let opened = Player::open(hwnd, width, height, &path, start, notify, generation);
         match opened {
             Ok(player) => {
                 log!("Opened renderer on {width}x{height}");
@@ -753,6 +738,7 @@ impl App {
     fn opened(&mut self) {
         if self.unsaved_video {
             self.unsaved_video = false;
+            self.saved_video = self.config.video.clone();
             self.save();
         }
     }
@@ -760,6 +746,7 @@ impl App {
     /// Stops trying until a new video is chosen and tells the user once.
     fn fail(&mut self, message: &str) {
         log!("Failed: {message}");
+        self.clear_failure();
         self.failed = true;
         self.active = None;
         self.resume_at = None;
@@ -768,28 +755,23 @@ impl App {
     }
 
     fn refresh_polled(&mut self) {
-        if desktop::covered() {
-            self.uncovered_polls = 0;
-            self.reasons |= reason::COVERED;
-        } else {
-            self.uncovered_polls = self.uncovered_polls.saturating_add(1);
-            // The last frame is still on screen, so the wait does not show.
-            let released = matches!(
-                &self.active,
-                Some(Active { player: Player::FrameServer(player), .. }) if player.is_released()
-            );
-            if !released || self.uncovered_polls >= REOPEN_POLLS {
-                self.reasons &= !reason::COVERED;
-            }
+        let released = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.player.is_released());
+        if let Some(covered) = self.coverage.poll(desktop::covered(), released) {
+            self.pauses.set(reason::COVERED, covered);
         }
+        self.refresh_app();
+    }
+
+    fn refresh_app(&mut self) {
         match desktop::foreground_app(&mut self.foreground) {
             // The tray menu is ours: keep the state from before it opened.
             Some("sundown.exe") => {}
             Some(app) => {
-                self.reasons &= !reason::APP;
-                if self.config.pause_apps.iter().any(|name| name == app) {
-                    self.reasons |= reason::APP;
-                }
+                let listed = self.config.pause_apps.iter().any(|name| name == app);
+                self.pauses.set(reason::APP, listed);
                 if app != "explorer.exe"
                     && app != SETTINGS_EXE
                     && self.last_app.as_deref() != Some(app)
@@ -797,7 +779,7 @@ impl App {
                     self.last_app = Some(app.to_owned());
                 }
             }
-            None => self.reasons &= !reason::APP,
+            None => self.pauses.set(reason::APP, false),
         }
     }
 
@@ -808,19 +790,29 @@ impl App {
         }
     }
 
-    fn save(&self) {
-        let result = if self.unsaved_video {
+    /// Returns false when the settings are not on disk.
+    fn save(&mut self) -> bool {
+        let mut config = self.config.clone();
+        if self.unsaved_video {
             // Keep the last saved video until the new one opens.
-            Config {
-                video: Config::load().video,
-                ..self.config.clone()
-            }
-            .save()
+            config.video = self.saved_video.clone();
+        }
+        let aside = if self.unread {
+            config::set_aside()
         } else {
-            self.config.save()
+            Ok(())
         };
-        if let Err(error) = result {
-            log!("Config save failed: {error}");
+        match aside.and_then(|()| {
+            self.unread = false;
+            config.save()
+        }) {
+            Ok(()) => true,
+            Err(error) => {
+                log!("Config save failed: {error}");
+                self.tray
+                    .balloon("Sundown", &format!("Settings not saved: {error}"));
+                false
+            }
         }
     }
 
@@ -839,10 +831,10 @@ impl App {
             )
         } else if self.failed {
             (Glyph::Idle, format!("Cannot play {name}"))
-        } else if self.reasons != 0 {
+        } else if self.pauses.any() {
             (
                 Glyph::Paused,
-                format!("Paused ({}): {name}", self.reason_text()),
+                format!("Paused ({}): {name}", self.pauses.text()),
             )
         } else if self.active.is_some() {
             (Glyph::Playing, format!("Playing {name}"))
@@ -857,7 +849,7 @@ impl App {
         };
         let published = Status {
             state,
-            reason: self.reason_text().to_owned(),
+            reason: self.pauses.text().to_owned(),
             video: self.config.video.clone(),
             last_app: self.last_app.clone(),
             can_capture: self.can_capture(),
@@ -873,23 +865,6 @@ impl App {
             self.status = status;
         }
     }
-
-    fn reason_text(&self) -> &'static str {
-        const ORDER: [(u8, &str); 8] = [
-            (reason::MANUAL, "manual"),
-            (reason::LOCKED, "locked"),
-            (reason::DISCONNECTED, "disconnected"),
-            (reason::DISPLAY_OFF, "display off"),
-            (reason::SAVER, "energy saver"),
-            (reason::ENERGY_SAVER, "energy saver"),
-            (reason::COVERED, "covered"),
-            (reason::APP, "app rule"),
-        ];
-        ORDER
-            .iter()
-            .find(|(flag, _)| self.reasons & flag != 0)
-            .map_or("", |(_, text)| text)
-    }
 }
 
 impl Drop for App {
@@ -898,6 +873,7 @@ impl Drop for App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_POLL);
             let _ = KillTimer(Some(self.hwnd), TIMER_RELEASE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_MISSING);
             for handle in self.power.drain(..) {
                 let _ = UnregisterPowerSettingNotification(handle);
             }
@@ -909,12 +885,17 @@ impl Drop for App {
     }
 }
 
-pub fn toggle_autostart() {
+/// Returns false when Windows refuses the change.
+pub fn toggle_autostart() -> bool {
     let enable = !config::autostart_enabled();
     match config::set_autostart(enable) {
         Ok(()) => log!("Start with Windows: {enable}"),
-        Err(error) => log!("Start with Windows change failed: {error}"),
+        Err(error) => {
+            log!("Start with Windows change failed: {error}");
+            return false;
+        }
     }
+    true
 }
 
 /// A lower-case exe name for the pause list, or `None` when `text` is not one.

@@ -1,6 +1,6 @@
 [package]
 name = "sundown"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 publish = false
 
@@ -8,7 +8,7 @@ publish = false
 embed-resource = "3"
 
 [dependencies]
-windows-core = "0.62.2"
+sundown-shared = { path = "../shared" }
 windows = { version = "0.62.2", features = [
     "Foundation",
     "Graphics_DirectX_Direct3D11",
@@ -23,7 +23,6 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
-    "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -38,6 +37,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
