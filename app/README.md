@@ -138,9 +138,25 @@ The log is `%APPDATA%\Sundown\wallpaper.log`. Each start makes a new one and kee
 
 ## Tested
 
-### Tested 0.4.1
+### 0.4.1, 2026-12-28
 
-TODO: main thread fills this in
+Same PC and display. `cargo fmt --check` and clippy are clean in all three crates. The unit tests pass: 22 in `app`, 13 in `shared` and 2 in `settings`. The commands ran against the release build with its own `APPDATA`.
+
+| Check | Result |
+| --- | --- |
+| `install.ps1` over a running 0.4.0, `-Uninstall`, then install with `-Autostart` | Exit code 0 each time. `config.ini` did not change. The uninstall left no program file, shortcut or Run value. |
+| Windows cover the desktop | 0.4.1 pauses with `reason=covered`. 0.4.0 kept playing under tiled windows and used 14.4% of one core. |
+| A video that is missing at the start | `state=failed`. It played by itself within 11 seconds after the file came back. |
+| `--next` with a broken video in the folder | It was skipped. With one video in the folder: exit code 1. |
+| A chosen video that cannot play | `state=failed`. `config.ini` kept the earlier video, folder and pause. |
+| `config.ini` locked by another program at the start | Read again and used after the lock was gone. |
+| `config.ini` with broken text | Set aside as `config.ini.bad`, and a new file was written. |
+| A save that fails | Exit code 1, and an error line in the settings window. |
+| A command while the tray menu is open | Exit code 1, "busy". |
+| Still wallpaper, set and restored by another program | Done in 0.3 seconds. With a failed save, the Windows wallpaper did not change. |
+| Settings window at 560, 720 and 1160 pixels, light and dark | 3, 4 and 7 columns. Scroll, Show more, Pause, Resume, Next and Start Sundown work. |
+
+Not tested: a lost graphics device, an Explorer restart, a drive that disappears during playback, a real sign-in, more than one display.
 
 ### 0.4.0, 2026-12-22
 
