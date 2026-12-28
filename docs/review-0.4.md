@@ -3,6 +3,8 @@
 Date: 2026-12-28
 Scope: Read-only audit of `d:\hobby\sundown` at commit `9dfd4d4` (v0.4.0). No source files were modified during the review.
 
+This describes 0.4.0. The GPUI settings window it reviews was replaced by a native one in 0.5.0. See [settings-window.md](settings-window.md).
+
 This document preserves every finding, empirical measurement, verification note, optimization, and architectural recommendation from the 2026-12-28 multi-agent review so future agents and contributors start with complete context.
 
 ---

@@ -2,6 +2,8 @@
 
 22 December 2026. Status: released as 0.3.0. 0.2.0 was never released on its own, so this release contains both.
 
+The GPUI window described here was replaced by a native one in 0.5.0. See [settings-window.md](settings-window.md).
+
 ## The window
 
 **Why.** The tray menu is enough to use Lull, but not to see it. It cannot show the clips, and rules and playlists are hard to find in submenus.

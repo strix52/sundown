@@ -16,7 +16,7 @@
 
 Sundown plays a looping video behind your desktop icons. It pauses when windows cover the desktop, when you lock the PC and when the display turns off. If it stays paused for 20 seconds, it also closes the video decoder, and memory use drops from 179 MB to 70 MB. The last frame stays on the desktop, and the video resumes from there.
 
-`sundown.exe` is a 0.5 MB Rust program that runs in the tray. Settings are in a separate program, `sundown-settings.exe`, which only runs while its window is open.
+`sundown.exe` is a 0.5 MB Rust program that runs in the tray. Settings are in a separate 0.6 MB program, `sundown-settings.exe`, which only runs while its window is open.
 
 ## Install
 
@@ -134,7 +134,7 @@ Sundown runs the WinRT `MediaPlayer` in frame-server mode. It copies each decode
 
 After 20 seconds paused, Sundown closes the `MediaPlayer` and trims the D3D device but keeps the window and the swap chain, so the last frame remains visible. To resume, it opens a new player, seeks to the saved position and waits for the seek to finish before it shows new frames.
 
-The settings window is a plain Win32 window drawn with Direct2D. It sends window messages to `sundown.exe`, which is the only process that writes the settings file.
+The settings window is a plain Win32 window drawn with Direct2D, without a UI framework. While open, it uses 23 to 29 MB of private memory ([comparison with GPUI and WebView2](docs/settings-window.md)). It sends window messages to `sundown.exe`, which is the only process that writes the settings file.
 
 More detail: [build notes and test log](app/README.md) · [design notes and benchmarks](docs/README.md)
 
