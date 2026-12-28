@@ -148,8 +148,8 @@ Same PC and display. `cargo fmt --check` and clippy are clean in all three crate
 | Windows cover the desktop | 0.4.1 pauses with `reason=covered`. 0.4.0 kept playing under tiled windows and used 14.4% of one core. |
 | A video that is missing at the start | `state=failed`. It played by itself within 11 seconds after the file came back. |
 | `--next` with a broken video in the folder | It was skipped. With one video in the folder: exit code 1. |
-| A chosen video that cannot play | `state=failed`. `config.ini` kept the earlier video, folder and pause. |
-| `config.ini` locked by another program at the start | Read again and used after the lock was gone. |
+| A chosen video that cannot play | `state=failed`. `config.ini` kept the earlier video, folder and pause. If that save fails, it is done again at exit. |
+| `config.ini` locked by another program at the start | Read again and used after the lock was gone. A video or pause chosen during the lock was kept. |
 | `config.ini` with broken text | Set aside as `config.ini.bad`, and a new file was written. |
 | A save that fails | Exit code 1, and an error line in the settings window. |
 | A command while the tray menu is open | Exit code 1, "busy". |

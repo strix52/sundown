@@ -143,6 +143,8 @@ pub struct App {
     config: Config,
     /// The config file could not be read. It is set aside before a save.
     unread: bool,
+    /// The last save failed, so the file is behind `config`.
+    save_failed: bool,
     /// The video in the config file.
     saved_video: Option<PathBuf>,
     pauses: Pauses,
@@ -229,6 +231,7 @@ impl App {
             saved_video: config.video.clone(),
             config,
             unread,
+            save_failed: false,
             pauses,
             failed: false,
             missing_ms: None,
@@ -599,12 +602,26 @@ impl App {
         self.active = None;
         self.resume_at = None;
         self.before = None;
-        self.unsaved_video = false;
         self.clear_failure();
         self.saved_video = config.video.clone();
-        self.pauses.set(reason::MANUAL, config.paused);
         self.pauses.savers_count = config.pause_on_energy_saver;
-        self.config = config;
+        let old = std::mem::replace(&mut self.config, config);
+        if self.save_failed {
+            // The user chose something while the file was locked. Keep that.
+            if old.video.is_some() {
+                self.before = self.unsaved_video.then(|| Before {
+                    playlist: self.config.playlist.clone(),
+                    paused: self.config.paused,
+                });
+                self.config.video = old.video;
+                self.config.playlist = old.playlist;
+            }
+            self.config.paused = old.paused;
+            self.save();
+        } else {
+            self.unsaved_video = false;
+        }
+        self.pauses.set(reason::MANUAL, self.config.paused);
     }
 
     /// Builds a new player after the old one could not continue.
@@ -733,7 +750,7 @@ impl App {
             self.config.original_wallpaper.clone(),
             self.config.original_position,
         );
-        let changed = original.is_some();
+        let replaces = original.as_ref().map(|original| original.path.clone());
         if let Some(original) = original {
             // On disk first, so the way back is never lost.
             self.config.original_wallpaper = Some(original.path);
@@ -746,13 +763,13 @@ impl App {
                 return false;
             }
         }
-        match still::set(&frame) {
+        match still::set(&frame, replaces.as_deref()) {
             Ok(()) => {
                 log!("Windows wallpaper set to the current frame");
                 true
             }
             Err(error) => {
-                if changed {
+                if replaces.is_some() {
                     (
                         self.config.original_wallpaper,
                         self.config.original_position,
@@ -937,8 +954,12 @@ impl App {
             }
             config.save()
         }) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.save_failed = false;
+                true
+            }
             Err(error) => {
+                self.save_failed = true;
                 log!("Config save failed: {error}");
                 self.tray
                     .balloon("Sundown", &format!("Settings not saved: {error}"));
@@ -1002,6 +1023,11 @@ impl Drop for App {
     fn drop(&mut self) {
         self.active = None;
         self.put_back();
+        // Whatever blocked the file may be gone. A file that was never read is
+        // left alone.
+        if self.save_failed && !self.unread {
+            self.save();
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_CONFIG);
             let _ = KillTimer(Some(self.hwnd), TIMER_POLL);

@@ -119,15 +119,22 @@ fn find_original() -> Result<Option<Original>> {
     Ok(Some(Original { path, position }))
 }
 
-/// Makes `frame` the Windows wallpaper.
-pub fn set(frame: &Frame) -> Result<()> {
-    with_com(|| apply(frame))
+/// Makes `frame` the Windows wallpaper. `replaces` is the path from `original`,
+/// or `None` for an earlier still.
+pub fn set(frame: &Frame, replaces: Option<&Path>) -> Result<()> {
+    with_com(|| apply(frame, replaces))
 }
 
-fn apply(frame: &Frame) -> Result<()> {
+fn apply(frame: &Frame, replaces: Option<&Path>) -> Result<()> {
     let dir = config::dir().ok_or_else(|| Error::new(E_FAIL, "APPDATA is not set"))?;
     let wallpaper = desktop_wallpaper()?;
     let before = current(&wallpaper)?;
+    if replaces.map_or(!is_still(&before), |path| path != before) {
+        return Err(Error::new(
+            E_FAIL,
+            "The Windows wallpaper changed just now, so Sundown left it alone. Try again",
+        ));
+    }
     // A new name each time: Windows may not reload a path it already shows.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
