@@ -2,6 +2,8 @@
 
 `sundown-settings.exe` contains the open-source libraries below. `sundown.exe` contains only `windows 0.62.2`, `windows-collections 0.3.2`, `windows-core 0.62.2`, `windows-future 0.3.2`, `windows-link 0.2.1`, `windows-numerics 0.3.1`, `windows-result 0.4.1`, `windows-strings 0.5.1`, `windows-threading 0.2.1` (all MIT OR Apache-2.0). Where a library offers a choice of licenses that includes MIT, Sundown uses it under MIT.
 
+Both programs also contain the [Rust standard library](https://github.com/rust-lang/rust), used under MIT.
+
 The icons are from [Lucide](https://lucide.dev) (ISC), partly derived from Feather (MIT). `settings/notices.py` writes this file.
 
 | Library | License | Source |
@@ -306,10 +308,11 @@ The icons are from [Lucide](https://lucide.dev) (ISC), partly derived from Feath
 - accesskit_windows 0.34.0: its source files say: Copyright 2021 The AccessKit Authors. All rights reserved. Copyright 2021 The Chromium Authors. All rights reserved. Copyright 2022 The AccessKit Authors. All rights reserved. Copyright 2023 The AccessKit Authors. All rights reserved. Copyright 2024 The AccessKit Authors. All rights reserved.
 - mac 0.1.1: the package names no copyright holder. The text is the standard one of its declared license, MIT.
 - seahash 4.1.0: the package names no copyright holder. The text is the standard one of its declared license, MIT.
+- Rust standard library: The Rust Project Contributors.
 
 ## License texts
 
-accesskit 0.24.1, accesskit_consumer 0.38.0, accesskit_windows 0.34.0, adler2 2.0.1, anyhow 1.0.105, async-channel 2.5.0, async-executor 1.14.1, async-fs 2.3.0, async-io 2.7.0, async-lock 3.5.0, async-net 2.0.0, async-process 2.6.0, async-task 4.8.0, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, dyn-clone 1.0.20, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, flume 0.12.0, futures-lite 2.7.0, inventory 0.3.27, itoa 1.0.19, mac 0.1.1, once_cell 1.21.4, parking 2.2.1, pin-project 1.2.0, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, ref-cast 1.0.27, rustc-hash 2.1.5, rustix 1.1.7, seahash 4.1.0, serde 1.0.230, serde_core 1.0.230, serde_json 1.0.157, siphasher 1.0.5, smol 2.0.2, smol_str 0.3.7, thiserror 2.0.21, tinyvec 1.13.3, utf-8 0.7.6, waker-fn 1.2.0, zmij 1.0.23
+accesskit 0.24.1, accesskit_consumer 0.38.0, accesskit_windows 0.34.0, adler2 2.0.1, anyhow 1.0.105, async-channel 2.5.0, async-executor 1.14.1, async-fs 2.3.0, async-io 2.7.0, async-lock 3.5.0, async-net 2.0.0, async-process 2.6.0, async-task 4.8.0, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, dyn-clone 1.0.20, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, flume 0.12.0, futures-lite 2.7.0, inventory 0.3.27, itoa 1.0.19, mac 0.1.1, once_cell 1.21.4, parking 2.2.1, pin-project 1.2.0, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, ref-cast 1.0.27, rustc-hash 2.1.5, rustix 1.1.7, seahash 4.1.0, serde 1.0.230, serde_core 1.0.230, serde_json 1.0.157, siphasher 1.0.5, smol 2.0.2, smol_str 0.3.7, thiserror 2.0.21, tinyvec 1.13.3, utf-8 0.7.6, waker-fn 1.2.0, zmij 1.0.23, Rust standard library
 
 ```text
 Permission is hereby granted, free of charge, to any
